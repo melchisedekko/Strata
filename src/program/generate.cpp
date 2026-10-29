@@ -15168,7 +15168,8 @@ int main(int argc, char** argv) {
                 if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
                 if (!from_sfx && !first_window)
                     for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
-                if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8) {
+                if (strata::core::MtpDrafter::top2_env() && !from_sfx && !first_window && a < T_mtp - 1 && a < 8 &&
+                    mtp.top2(a) >= 0) {   // (a depth the round did not draft has no runner-up, so it is not counted)
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
@@ -15746,6 +15747,16 @@ int main(int argc, char** argv) {
                                      "of %lld windows\n", (long long) t2_rej[0], (long long) t2_hit[0], (long long) t2_rej[1],
                              (long long) t2_hit[1], (long long) t2_rej[2], (long long) t2_hit[2], (long long) t2_rej[3],
                              (long long) t2_hit[3], (long long) dec_windows);
+            // The tree gate's input (tools/tree_gate.py), one line per depth so that it can be read off a server log:
+            // p_i = accepted/tested at depth i, h_i = runner-up hits / rejections at depth i.  A depth the MTP chain
+            // never reached has tested 0, and one it never drafted has rejected 0; both read as "not measured".
+            if (std::getenv("STRATA_SPEC_DEPTH") != nullptr || strata::core::MtpDrafter::top2_env())
+                for (int d = 0; d < 8; ++d)
+                    std::fprintf(stderr, "strata serve: spec depth %d: tested %lld accepted %lld p=%.4f rejected %lld "
+                                         "runnerup %lld h=%.4f\n", d, (long long) dp_tested[d], (long long) dp_ok[d],
+                                 dp_tested[d] > 0 ? (double) dp_ok[d] / (double) dp_tested[d] : 0.0,
+                                 (long long) t2_rej[d], (long long) t2_hit[d],
+                                 t2_rej[d] > 0 ? (double) t2_hit[d] / (double) t2_rej[d] : 0.0);
             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
                 std::fprintf(stderr, "strata serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
                                      "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
@@ -16541,6 +16552,8 @@ int main(int argc, char** argv) {
         std::vector<int32_t> sbuf((size_t) o.spec, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
+        int64_t t2_rej[8] = {}, t2_hit[8] = {};   // STRATA_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
+        int64_t dp_tested[8] = {}, dp_ok[8] = {};   // STRATA_SPEC_DEPTH=1: MTP drafts tested / accepted by depth
         std::vector<int32_t> cbuf((size_t) o.spec, 0), ctail;
         strata::spec::PromptLookupSource lookup_src(sfx);
         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
@@ -16766,6 +16779,14 @@ int main(int argc, char** argv) {
             ++accepted_hist[(size_t) a];
             if (from_sfx) { ++sfx_windows; sfx_drafts += T - 1; sfx_ok += a; }
             if (chain_n > 0) { ++chain_windows; chain_drafts += chain_n; chain_ok += std::max(0, a - (T_mtp - 1)); }
+            // the same two diagnostics the serve path keeps (STRATA_SPEC_DEPTH, STRATA_MTP_TOP2), for the CLI runs
+            if (use_mtp && !from_sfx && T_mtp > 1)
+                for (int d = 0; d < T_mtp - 1 && d < 8 && d <= a; ++d) { ++dp_tested[d]; dp_ok[d] += d < a; }
+            if (strata::core::MtpDrafter::top2_env() && use_mtp && !from_sfx && a < T_mtp - 1 && a < 8 &&
+                mtp.top2(a) >= 0) {   // (a depth the round did not draft has no runner-up, so it is not counted)
+                ++t2_rej[a];
+                if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
+            }
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
@@ -16836,6 +16857,14 @@ int main(int argc, char** argv) {
         if (o.lookup_chain > 0)
             std::printf("%-24s %lld windows, chained drafts accepted %lld of %lld\n", "lookup chain",
                         (long long) chain_windows, (long long) chain_ok, (long long) chain_drafts);
+        // The tree gate's input (tools/tree_gate.py), one line per depth in the serve path's form: p_i =
+        // accepted/tested at depth i, h_i = runner-up hits / rejections at depth i
+        if (std::getenv("STRATA_SPEC_DEPTH") != nullptr || strata::core::MtpDrafter::top2_env())
+            for (int d = 0; d < 8; ++d)
+                std::printf("spec depth %d: tested %lld accepted %lld p=%.4f rejected %lld runnerup %lld h=%.4f\n", d,
+                            (long long) dp_tested[d], (long long) dp_ok[d],
+                            dp_tested[d] > 0 ? (double) dp_ok[d] / (double) dp_tested[d] : 0.0, (long long) t2_rej[d],
+                            (long long) t2_hit[d], t2_rej[d] > 0 ? (double) t2_hit[d] / (double) t2_rej[d] : 0.0);
         if (spec_cost) std::printf("%-24s %s\n", "spec cost table", policy.cost_table_text().c_str());
         if (!t_cycle.empty()) {
             std::printf("%-24s", "window cost (ms/round)");

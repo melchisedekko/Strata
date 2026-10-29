@@ -525,6 +525,9 @@ void MtpDrafter::record_top2(int j) {
     if ((int64_t) lg_host_.size() < nv) lg_host_.resize((size_t) nv);
     if ((int) top2_.size() < max_t_) top2_.assign((size_t) max_t_, -1);
     if (j < 0 || j >= max_t_) return;
+    // cs_ is created non-blocking, so a plain copy would not wait for the step whose head logits this reads (the
+    // host learns of the step from its mapped flag, which the step's last kernel writes): a diagnostic can wait
+    cudaStreamSynchronize(cs_);
     if (cudaMemcpy(lg_host_.data(), head_logits_, (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
         top2_[(size_t) j] = -1;
         return;
@@ -1553,6 +1556,12 @@ DraftTiming g_dt;
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts) {
+    // STRATA_MTP_TOP2 (a diagnostic for tree drafts): each round starts with no runner-up, so a depth this round did
+    // not draft reads -1 rather than the previous round's token (the caller counts only the depths it has an answer
+    // for).  The steps then run one at a time, because the runner-up is read from head_logits_ row 0, which the next
+    // step's graph overwrites (see `record_top2`).
+    const bool want_top2 = top2_env();
+    if (want_top2) top2_.assign((size_t) max_t_, -1);
 #if defined(STRATA_GPU_METAL)
     {
         if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
@@ -1635,7 +1644,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     };
 
     int n = 0;
-    if (min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
+    if (!want_top2 && min_p <= 0.0f && !chain_rule_ && max_steps > 0) {
         if (cudaGraphLaunch(cp ? round_exec_c_[T] : round_exec_[T], cs_) != cudaSuccess) {
             err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -1700,6 +1709,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
+        if (want_top2) record_top2(0);   // (this step's head logits are still row 0: the next launch is below)
         n = 1;
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
@@ -1718,6 +1728,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             pj = ((volatile float*) h_prob_)[j];
             if (probs) probs[j] = pj;
+            if (want_top2) record_top2(j);
             ++n;
         }
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain
