@@ -1101,6 +1101,66 @@ void extra_sources_append(const int32_t* t, size_t n) {
     for (auto& src : strata::spec::extra_draft_sources()) src->append(t, n);
 }
 
+// STRATA_SPEC_TRACE=<path> (a measurement, off by default; Stage 0 of .tree-notes/TREE_PLAN.md): one CSV line per
+// verify round whose rows came from the MTP drafter, for the round-by-round tree study of .tree-notes/STAGE0B.md:
+//
+//     request,p,T,a,ru_overlap,p1_0,p2_0,acc_0,ru_0,p1_1,p2_1,acc_1,ru_1,...
+//
+// `request` counts the requests of this process, `p` is the window's first position, `T` its rows (a lookup chain's
+// rows included), `a` the drafts the model accepted - so a round commits a + 1 tokens.  Then four fields per drafted
+// depth j (j = 0 is the window's second row): the draft's own probability (the value the window was chosen from),
+// its runner-up's probability under the same head distribution (-1: not recorded), whether the depth was accepted
+// (1/0, -1 past the first rejection) and, at the first rejected depth only, whether the runner-up was the model's
+// token (1/0, -1 elsewhere).  `ru_overlap` is always -1: how many of the runner-up's would-be experts the window
+// already holds needs the router's output for a row the window does not hold, which is a forward this path does not
+// run (STAGE0B.md section 2).  Lines are buffered and flushed at the end of every request; with the variable unset
+// nothing is opened and nothing is written.
+struct SpecTrace {
+    std::FILE* f = nullptr;
+    int64_t request = 0;
+    SpecTrace() {
+        const char* path = std::getenv("STRATA_SPEC_TRACE");
+        if (path == nullptr || path[0] == '\0') return;
+        f = std::fopen(path, "a");   // appended: several runs (or a serve restarted) pool their rounds
+        if (f == nullptr) {
+            std::fprintf(stderr, "strata: STRATA_SPEC_TRACE: cannot open %s\n", path);
+            return;
+        }
+        if (std::ftell(f) == 0)   // a fresh file names its columns; the reader skips a '#' line
+            std::fprintf(f, "# request,p,T,a,ru_overlap, then p1_j,p2_j,accepted_j,runnerup_right_j per drafted depth j\n");
+    }
+    /// One round.  `prob` holds the drafts' probabilities as the drafter wrote them (0 past the last draft), `outv` the
+    /// window's argmax after each row; `T_mtp` the rows the MTP drafted (the rest are a lookup chain's).
+    void round(int64_t p, int T, int T_mtp, int a, const float* prob, const strata::core::MtpDrafter& mtp,
+               const int32_t* outv) {
+        if (f == nullptr) return;
+        int nq = 0;   // a draft the chain stopped before is 0 in `prob` (MtpDrafter::draft zeroes it), so it is not logged
+        while (nq < T_mtp - 1 && nq < mtp.max_t() - 1 && prob[nq] > 0.0f) ++nq;
+        std::fprintf(f, "%lld,%lld,%d,%d,-1", (long long) request, (long long) p, T, a);
+        for (int j = 0; j < nq; ++j) {
+            const int32_t r2 = mtp.top2(j);
+            const int acc = j < a ? 1 : (j == a ? 0 : -1);
+            const int ru = j == a && r2 >= 0 ? (r2 == outv[j] ? 1 : 0) : -1;
+            std::fprintf(f, ",%.4f,%.4f,%d,%d", (double) prob[j], (double) mtp.top2_prob(j), acc, ru);
+        }
+        std::fputc('\n', f);
+    }
+    /// A request's rounds are on disk before the next request starts.
+    void end_request() {
+        if (f == nullptr) return;
+        std::fflush(f);
+        ++request;
+    }
+    ~SpecTrace() {
+        if (f != nullptr) std::fclose(f);
+    }
+};
+
+SpecTrace& spec_trace() {
+    static SpecTrace t;
+    return t;
+}
+
 bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
     out.clear();
     std::string text(s);
@@ -15173,6 +15233,9 @@ int main(int argc, char** argv) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+                // STRATA_SPEC_TRACE: this round as it ran, for tools/tree_gate.py --trace (STAGE0B.md)
+                if (!from_sfx && !first_window && T_mtp > 1)
+                    spec_trace().round(p, T, T_mtp, a, dprob.data(), mtp, outv.data());
                 const Clock::time_point tw1 = Clock::now();
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
@@ -15757,6 +15820,7 @@ int main(int argc, char** argv) {
                                  dp_tested[d] > 0 ? (double) dp_ok[d] / (double) dp_tested[d] : 0.0,
                                  (long long) t2_rej[d], (long long) t2_hit[d],
                                  t2_rej[d] > 0 ? (double) t2_hit[d] / (double) t2_rej[d] : 0.0);
+            spec_trace().end_request();   // STRATA_SPEC_TRACE: this request's rounds are on disk before the next one
             for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
                 std::fprintf(stderr, "strata serve: CUDA%d: %lld expert entries, %lld active layer launches, %.1f MiB returned "
                                      "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
@@ -16489,14 +16553,10 @@ int main(int argc, char** argv) {
                 if (*q == ',') ++q;
             }
         }
-        // STRATA_SPEC_TRACE=<file> (bench only, off by default): one line per round, "T a sfx ms p1 p2 ..." (window rows, drafts accepted,
-        // lookup window, round ms, the MTP draft probabilities), for offline window-length policy studies
         // STRATA_SPEC_COST=1 (A/B arm, bench): the MTP window by expected tokens per ms at this machine's measured row costs
         // (DraftPolicy::keep_draft, step by step) instead of "draft probability >= --spec-min-p"
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();
         std::vector<float> dwin((size_t) o.spec, 0.0f);   // the draft probabilities this round's window was chosen from
-        std::FILE* spec_trace = nullptr;
-        if (const char* tf = std::getenv("STRATA_SPEC_TRACE"); tf != nullptr && tf[0] != '\0') spec_trace = std::fopen(tf, "w");
         std::vector<double> t_cycle_ms((size_t) o.spec + 1, 0.0);
         std::vector<int64_t> t_cycle_n((size_t) o.spec + 1, 0), t_cycle_seen((size_t) o.spec + 1, 0);
         // STRATA_SPEC_T_CYCLE (bench): the CPU's misses per round by window width (ExpertDispatch::multi_misses /
@@ -16787,6 +16847,10 @@ int main(int argc, char** argv) {
                 ++t2_rej[a];
                 if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
             }
+            // STRATA_SPEC_TRACE: this round as it ran, for tools/tree_gate.py --trace (STAGE0B.md).  Read here, at the
+            // accept site, because draft_next() below starts the next round and replaces these values.
+            if (use_mtp && !from_sfx && timed_round && T_mtp > 1)
+                spec_trace().round(p, T, T_mtp, a, dprob.data(), mtp, outv.data());
             bool eos = false;
             for (int i = 0; i <= a && (int64_t) produced.size() < max_new && !eos; ++i) {
                 produced.push_back(outv[(size_t) i]);
@@ -16811,11 +16875,6 @@ int main(int argc, char** argv) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (spec_trace != nullptr && timed_round) {
-                std::fprintf(spec_trace, "%d %d %d %.3f", T, a, from_sfx ? 1 : 0, round_ms);
-                for (int i = 0; i < o.spec - 1; ++i) std::fprintf(spec_trace, " %.4f", (double) dwin[(size_t) i]);
-                std::fprintf(spec_trace, "\n");
-            }
             if (!t_cycle.empty() && timed_round && T <= o.spec && t_cycle_seen[(size_t) T]++ > 0) {
                 t_cycle_ms[(size_t) T] += round_ms;
                 ++t_cycle_n[(size_t) T];
@@ -16838,7 +16897,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (hashes != nullptr) std::fclose(hashes);
-        if (spec_trace != nullptr) std::fclose(spec_trace);
+        spec_trace().end_request();   // STRATA_SPEC_TRACE: this run is one request, its rounds are on disk
         std::printf("%-24s %lld rounds of %d, drafts accepted %lld of %lld (%.3f), %.2f tokens per round\n",
                     "speculation", (long long) rounds, o.spec, (long long) drafts_ok, (long long) drafts_total,
                     drafts_total > 0 ? (double) drafts_ok / (double) drafts_total : 0.0,

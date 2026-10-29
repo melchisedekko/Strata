@@ -1,0 +1,10 @@
+# s(T): the verify window's ms per round on the RX 6800 XT, T1..T12, one measured run per line, empty where
+# that run has no measurement (tools/tree_gate.py takes the median of each column).
+# T1..T8: the three runs recorded in .tree-notes/frozen_rx6800xt.txt.
+# T9..T12: the figures in src/spec/draft_policy.cpp:13-18 (same card, code and chat, 0/16K/100K context;
+# T8 177.2, T9 215.3, T10 199.6, T11 212.3, T12 223.3 against T1 69.3).  A dash is a column that run has no
+# measurement for (the empty field of the frozen file's format, spelled out so that it can be counted).
+66.8,73.0,94.8,112.6,143.9,141.2,165.8,181.0
+66.9,72.1,93.6,111.9,141.9,139.6,163.9,177.8
+67.7,74.0,93.7,112.5,143.7,140.2,165.9,179.9
+-,-,-,-,-,-,-,-,215.3,199.6,212.3,223.3

@@ -69,7 +69,12 @@ public:
     void set_draft_vocab(const std::string& path) { dvocab_path_ = path; }
     /// STRATA_MTP_TOP2=1 (diagnostic): draft j's runner-up token in the last draft() (-1 = unknown)
     static bool top2_env();
+    /// STRATA_SPEC_TRACE=<path> (a measurement, off by default): the per-round trace of generate.cpp reads the
+    /// runner-up of every draft, so it switches the same recording on without the flag above
+    static bool trace_env();
     int32_t top2(int j) const { return j >= 0 && j < (int) top2_.size() ? top2_[(size_t) j] : -1; }
+    /// Draft j's runner-up probability under the same head distribution as its own (-1: not recorded)
+    float top2_prob(int j) const { return j >= 0 && j < (int) top2_p_.size() ? top2_p_[(size_t) j] : -1.0f; }
     int max_t() const { return max_t_; }
     uint64_t vram_bytes() const { return vram_; }
     /// The draft layer's K/V state (read-only: --serve's STRATA_STATE_HASH check hashes it)
@@ -225,8 +230,9 @@ private:
     const void* wq(const char* name, int& type) const;
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);
     bool make_q4_head(std::string& err);
-    void record_top2(int j);
+    void record_top2(int j, float p1);
     std::vector<int32_t> top2_, dvocab_host_;
+    std::vector<float> top2_p_;   ///< the same runner-ups' probabilities (record_top2)
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)
     /// A window wider than the MTP's own: the rows the round's graphs have no room for, caught up through the prompt

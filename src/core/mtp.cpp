@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -518,18 +519,29 @@ bool MtpDrafter::top2_env() {
     return on;
 }
 
+// STRATA_SPEC_TRACE=<path>: the per-round trace (src/program/generate.cpp) records each draft's probability, its
+// runner-up's and whether the runner-up was the model's token, i.e. it reads the same two values top2_env() makes.
+bool MtpDrafter::trace_env() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_SPEC_TRACE"); return v && v[0] != '\0'; }();
+    return on;
+}
+
 // STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
 // the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
-void MtpDrafter::record_top2(int j) {
+// `p1` is the draft's own probability (h_prob_), which the head's row_top_prob wrote as 1/sum(exp(l - l_top)):
+// the runner-up's is the same normaliser times exp(l2 - l1), so no second pass over the vocabulary is needed.
+void MtpDrafter::record_top2(int j, float p1) {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
     if ((int64_t) lg_host_.size() < nv) lg_host_.resize((size_t) nv);
     if ((int) top2_.size() < max_t_) top2_.assign((size_t) max_t_, -1);
+    if ((int) top2_p_.size() < max_t_) top2_p_.assign((size_t) max_t_, -1.0f);
     if (j < 0 || j >= max_t_) return;
     // cs_ is created non-blocking, so a plain copy would not wait for the step whose head logits this reads (the
     // host learns of the step from its mapped flag, which the step's last kernel writes): a diagnostic can wait
     cudaStreamSynchronize(cs_);
     if (cudaMemcpy(lg_host_.data(), head_logits_, (size_t) nv * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
         top2_[(size_t) j] = -1;
+        top2_p_[(size_t) j] = -1.0f;
         return;
     }
     int64_t b1 = -1, b2 = -1;
@@ -539,6 +551,7 @@ void MtpDrafter::record_top2(int j) {
         else if (b2 < 0 || v > lg_host_[(size_t) b2]) b2 = i;
     }
     top2_[(size_t) j] = b2 < 0 ? -1 : dhead_ != nullptr ? dvocab_host_[(size_t) b2] : (int32_t) b2;
+    top2_p_[(size_t) j] = b2 < 0 ? -1.0f : (float) ((double) p1 * std::exp((double) (lg_host_[(size_t) b2] - lg_host_[(size_t) b1])));
 }
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
@@ -1559,9 +1572,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     // STRATA_MTP_TOP2 (a diagnostic for tree drafts): each round starts with no runner-up, so a depth this round did
     // not draft reads -1 rather than the previous round's token (the caller counts only the depths it has an answer
     // for).  The steps then run one at a time, because the runner-up is read from head_logits_ row 0, which the next
-    // step's graph overwrites (see `record_top2`).
-    const bool want_top2 = top2_env();
-    if (want_top2) top2_.assign((size_t) max_t_, -1);
+    // step's graph overwrites (see `record_top2`).  STRATA_SPEC_TRACE needs the same two values, so it turns the
+    // recording on as well - and with it this step-at-a-time path: a traced run measures rates, never timings.
+    const bool want_top2 = top2_env() || trace_env();
+    if (want_top2) {
+        top2_.assign((size_t) max_t_, -1);
+        top2_p_.assign((size_t) max_t_, -1.0f);
+    }
 #if defined(STRATA_GPU_METAL)
     {
         if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
@@ -1709,7 +1726,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         drafts[0] = ((volatile int32_t*) h_out_)[0];
         float pj = ((volatile float*) h_prob_)[0];
         if (probs) probs[0] = pj;
-        if (want_top2) record_top2(0);   // (this step's head logits are still row 0: the next launch is below)
+        if (want_top2) record_top2(0, pj);   // (this step's head logits are still row 0: the next launch is below)
         n = 1;
         for (int j = 1; j < max_steps && (chain_rule_ ? chain_rule_(j - 1, pj) : pj >= min_p); ++j) {
             if (dt) cudaEventRecord(g_dt.eb[j], cs_);
@@ -1728,7 +1745,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             pj = ((volatile float*) h_prob_)[j];
             if (probs) probs[j] = pj;
-            if (want_top2) record_top2(j);
+            if (want_top2) record_top2(j, pj);
             ++n;
         }
         if (chain_rule_ && n >= max_steps) (void) chain_rule_(n - 1, pj);   // the last step of a full chain

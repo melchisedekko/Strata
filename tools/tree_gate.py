@@ -32,6 +32,44 @@ costs s(T) + expert_extra x (s(T) - s(1)) (TREE_PLAN.md sec. 3), expert_extra de
 Output: expected tokens per round and ms/token for the best shape of each family, for every row budget up
 to 12 with the shape it chose, the h a tree would need to tie the best chain, and Gate 0's verdict.
 Nothing here is a measurement: it is the plan's arithmetic on measured inputs.
+
+TRACE MODE (Stage 0b, .tree-notes/STAGE0B.md)
+
+    python tools/tree_gate.py --trace serve.csv [...]
+
+Input: the per-round CSV the engine writes with STRATA_SPEC_TRACE=<path> (src/program/generate.cpp), one line
+per MTP-drafted verify round:
+
+    request,p,T,a,ru_overlap,p1_0,p2_0,acc_0,ru_0,p1_1,p2_1,acc_1,ru_1,...
+
+p1_j is the drafter's own probability for the draft at depth j, p2_j its runner-up's, acc_j whether the model
+accepted that depth (1/0, -1 past the first rejection), ru_j whether the runner-up was the model's token at
+the first rejected depth (1/0, -1 elsewhere).  '#' lines (the file's own header) are skipped.
+
+This mode does not pool the rounds into one p/h curve: it replays them one at a time, because the sibling row
+is placed per round, from that round's own probabilities (EAGLE-2 builds its tree from the drafter's
+confidence; TREE_PLAN.md sec. 5.4 says the placement is a sort by (1-p_d)h_d, not a search).  Two policies:
+
+  chain as run      every round as the trace recorded it: a + 1 tokens for s(T) milliseconds.
+  runner-up row     if the least confident drafted depth of the round has p1 < theta (theta over
+                    0.20..0.90), one sibling row holding the drafter's runner-up is added at that depth.
+                    It earns one token exactly when the first rejection is at that depth and the runner-up
+                    was the model's token (ru_j = 1), and nothing otherwise - a sibling that leaves the
+                    spine is a leaf (TREE_PLAN.md sec. 5.4).  Two row budgets:
+                      same   the window keeps T rows: the chain's deepest row makes room for the sibling
+                             (a fully accepted window then gives up one committed token)
+                      plus1  the window is T + 1 rows, priced at s(T + 1) (a round already at the 12-row
+                             ceiling kVerifyMaxT cannot add one and stays a chain)
+                    The sibling is a different continuation from the chain's rows, so its row carries the
+                    expert-union penalty: extra x (s(T') - s(1)) / (T' - 1) for the one row it adds.
+
+Cost: the same measured s(T) file (default .tree-notes/s_table_t12.txt, medians per column).  Round time =
+s(T); the draft and the commit are left out of both arms (.tree-notes/STAGE0B.md section 6), which makes this
+a comparison of row budgets, not a prediction of tok/s.
+
+Output: the trace's own rates (rounds, T, accepted, how often the runner-up was right), the chain as run,
+the two policies per theta, the best theta, and GO/NO-GO: GO means the best policy's ms/token is at least
+3% below the chain as run's (--margin), i.e. a tree that would be worth its draft-walk kernel.
 """
 from __future__ import annotations
 
@@ -44,6 +82,8 @@ import sys
 
 K_MAX_T = 12   # kVerifyMaxT, include/strata/kernels/verify_kernels.hpp:23
 DEF_S_TABLE = pathlib.Path(__file__).resolve().parent.parent / ".tree-notes" / "s_table_t12.txt"
+TRACE_HEAD = 5   # request,p,T,a,ru_overlap; then 4 fields per drafted depth
+DEF_GO_MARGIN = 0.03   # Stage 0b's gate: 3% fewer ms/token than the chain as run
 
 _DEPTH = re.compile(r"spec depth\s+(\d+):\s*(.+)$")
 _COUNT = re.compile(r"\b(tested|accepted|rejected|runnerup)\s+(\d+)")
@@ -230,9 +270,170 @@ def shape_text(plan: dict) -> str:
     return " + ".join(parts) if parts else "chain"
 
 
+# ---- trace mode (Stage 0b): the rounds as they ran, replayed under a per-round sibling rule -------------------
+
+def read_trace(paths: list[str]) -> list[dict]:
+    """The rounds of a STRATA_SPEC_TRACE file, in the order they were written ('#' lines are its own header)."""
+    out = []
+    for p in paths:
+        text = sys.stdin.read() if p == "-" else pathlib.Path(p).read_text(errors="replace")
+        for n, line in enumerate(text.splitlines(), 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            fields = line.split(",")
+            if len(fields) < TRACE_HEAD or (len(fields) - TRACE_HEAD) % 4:
+                raise SystemExit(f"{p}:{n}: not a trace line: {len(fields)} fields, expected {TRACE_HEAD} + 4 a depth")
+            try:
+                head = [int(x) for x in fields[:TRACE_HEAD]]
+                vals = [float(x) for x in fields[TRACE_HEAD:]]
+            except ValueError:
+                raise SystemExit(f"{p}:{n}: not a trace line: a field is not a number")
+            depths = [(p1, p2, int(acc), int(ru)) for p1, p2, acc, ru in
+                      (vals[i:i + 4] for i in range(0, len(vals), 4))]   # (p1, runner-up p2, accepted, runner-up right)
+            out.append({"request": head[0], "p": head[1], "T": head[2], "a": head[3], "overlap": head[4],
+                        "depths": depths})
+    if not out:
+        raise SystemExit("no trace lines in the input: run the engine with STRATA_SPEC_TRACE=<path> (STAGE0B.md)")
+    return out
+
+
+def window_ms(s: dict[int, float], t: int, extra: float, n_sib: int) -> float | None:
+    """A round of `t` rows: the measured s(t), plus the expert-union penalty on `n_sib` rows that leave the chain."""
+    if t not in s:
+        return None
+    if n_sib <= 0 or t < 2:
+        return s[t]
+    return s[t] + extra * (s[t] - s[1]) * float(n_sib) / float(t - 1)
+
+
+def replay(rounds: list[dict], s: dict[int, float], theta: float, mode: str, extra: float) -> dict:
+    """One policy over every round: the chain as it was drafted, or one runner-up row at the least sure depth."""
+    tok = 0
+    ms = 0.0
+    added = paid = ceiling = 0
+    for r in rounds:
+        T, a, dep = r["T"], r["a"], r["depths"]
+        tokens, t, n_sib = a + 1, T, 0
+        if dep:
+            j = min(range(len(dep)), key=lambda i: dep[i][0])   # the least confident drafted depth
+            if dep[j][0] < theta:
+                if mode == "plus1" and window_ms(s, T + 1, extra, 1) is None:
+                    ceiling += 1   # a window already at the 12-row ceiling cannot add a row
+                else:
+                    n_sib, added = 1, added + 1
+                    if j == a and dep[j][3] == 1:   # the first rejection is here and the runner-up was the model's
+                        tokens += 1
+                        paid += 1
+                    if mode == "same":   # the chain's deepest row makes room (it was a token only if all were accepted)
+                        if a == T - 1:
+                            tokens -= 1
+                    else:
+                        t = T + 1
+        tok += tokens
+        w = window_ms(s, t, extra, n_sib)
+        # (None cannot happen here: trace_main holds a curve for every T the trace used, and T + 1 only when it has one)
+        ms += 0.0 if w is None else w
+    n = len(rounds)
+    return {"theta": theta, "mode": mode, "rounds": n, "added": added, "paid": paid, "ceiling": ceiling,
+            "tokens": tok, "ms": ms, "tokens_per_round": tok / n if n else 0.0,
+            "ms_per_token": ms / tok if tok else float("inf")}
+
+
+def trace_main(a) -> int:
+    curve = read_s_table(pathlib.Path(a.s_table))
+    rounds = read_trace(a.trace)
+    have = {r["T"] for r in rounds}
+    missing = [t for t in sorted(have) if t not in curve]
+    if missing:
+        raise SystemExit(f"{a.s_table}: no measurement for T{missing[0]}, which the trace has")
+    margin = a.margin if a.margin is not None else DEF_GO_MARGIN
+    extra = a.expert_extra
+
+    base_ms = sum(curve[r["T"]] for r in rounds)
+    base_tok = sum(r["a"] + 1 for r in rounds)
+    base_rate = base_ms / base_tok
+    t_mean = statistics.fmean(r["T"] for r in rounds)
+    a_mean = statistics.fmean(r["a"] for r in rounds)
+    rej = [r for r in rounds if r["a"] < len(r["depths"])]
+    hits = sum(1 for r in rej if r["depths"][r["a"]][3] == 1)
+    p1_rej = [r["depths"][r["a"]][0] for r in rej]
+    p2_rej = [r["depths"][r["a"]][1] for r in rej if r["depths"][r["a"]][1] >= 0.0]
+    p1_all = [d[0] for r in rounds for d in r["depths"]]
+
+    grid = []
+    th = a.theta_min
+    while th <= a.theta_max + 1e-9:
+        grid.append(round(th, 4))
+        th += a.theta_step
+    rows = [replay(rounds, curve, th, mode, extra) for mode in ("same", "plus1") for th in grid]
+    best = min(rows, key=lambda r: r["ms_per_token"])
+    gain = 1.0 - best["ms_per_token"] / base_rate   # the fraction of ms/token the best policy takes off
+    verdict = "GO" if gain >= margin else "NO-GO"
+
+    per_depth = []   # where the value is: the first rejection by drafted depth
+    for d in range(max((len(r["depths"]) for r in rounds), default=0)):
+        here = [r for r in rej if r["a"] == d]
+        if here:
+            per_depth.append({"depth": d, "rounds": len(here),
+                              "runnerup_right": sum(1 for r in here if r["depths"][d][3] == 1),
+                              "mean_p1": statistics.fmean(r["depths"][d][0] for r in here)})
+
+    if a.json:
+        print(json.dumps({"rounds": len(rounds), "requests": len({r["request"] for r in rounds}),
+                          "T_mean": t_mean, "accepted_mean": a_mean,
+                          "baseline": {"ms": base_ms, "tokens": base_tok, "ms_per_token": base_rate},
+                          "rejected_rounds": len(rej), "runnerup_right": hits,
+                          "mean_p1": statistics.fmean(p1_all) if p1_all else 0.0,
+                          "mean_p1_at_rejection": statistics.fmean(p1_rej) if p1_rej else 0.0,
+                          "mean_p2_at_rejection": statistics.fmean(p2_rej) if p2_rej else -1.0,
+                          "per_depth": per_depth, "policies": rows, "best": best,
+                          "saved": gain, "go_margin": margin, "verdict": verdict,
+                          "expert_extra": extra, "s": {str(k): v for k, v in curve.items()}}, indent=1))
+        return 0
+
+    print(f"trace: {len(rounds)} rounds from {len({r['request'] for r in rounds})} request(s); mean T {t_mean:.2f}, "
+          f"mean accepted {a_mean:.2f} of T-1, mean draft p1 {statistics.fmean(p1_all) if p1_all else 0.0:.3f}")
+    print(f"       {len(rej)} rounds ({100.0 * len(rej) / len(rounds):.1f}%) were rejected inside the drafts; "
+          f"the runner-up was the model's token in {hits} of them (h {hits / len(rej) if rej else 0.0:.3f})")
+    if p1_rej:
+        print(f"       at the first rejection: mean p1 {statistics.fmean(p1_rej):.3f}, "
+              f"mean runner-up p2 {statistics.fmean(p2_rej) if p2_rej else -1.0:.4f}"
+              f"{' (not recorded)' if not p2_rej else ''}")
+    if per_depth:
+        print(f"       {'depth':>5s} {'rejected':>8s} {'ru right':>8s} {'h_j':>6s} {'p1':>6s}")
+        for d in per_depth:
+            print(f"       {d['depth']:5d} {d['rounds']:8d} {d['runnerup_right']:8d} "
+                  f"{d['runnerup_right'] / d['rounds']:6.3f} {d['mean_p1']:6.3f}")
+    print()
+    print(f"chain as run: {base_tok / len(rounds):.3f} tokens/round, {base_rate:.1f} ms/token, "
+          f"{1000.0 / base_rate:.1f} tok/s  ({base_ms:.0f} ms over {base_tok} tokens)")
+    print()
+    print(f"expert-union penalty +{100.0 * extra:.0f}% per row that leaves the chain; "
+          f"a GO needs {100.0 * margin:.0f}% fewer ms/token than the chain as run")
+    for mode, label in (("same", "same row budget"), ("plus1", "+1 row")):
+        print()
+        print(f"{label}: {'theta':>5s} {'added':>6s} {'paid':>5s} {'tok/round':>9s} {'ms/token':>9s} {'delta':>7s}")
+        for r in (x for x in rows if x["mode"] == mode):
+            print(f"{'':>15s} {r['theta']:5.2f} {r['added']:6d} {r['paid']:5d} {r['tokens_per_round']:9.3f} "
+                  f"{r['ms_per_token']:9.1f} {100.0 * (r['ms_per_token'] / base_rate - 1.0):+6.1f}%"
+                  + (f"  ({r['ceiling']} rounds at the 12-row ceiling)" if r["ceiling"] else ""))
+    print()
+    print(f"best: {best['mode']} budget, theta {best['theta']:.2f}  {best['tokens_per_round']:.3f} tokens/round, "
+          f"{best['ms_per_token']:.1f} ms/token ({100.0 * (best['ms_per_token'] / base_rate - 1.0):+.1f}%), "
+          f"the added row paid in {best['paid']} of {best['added']} rounds")
+    print(f"Gate 0b: {verdict}   (GO needs >= {100.0 * margin:.0f}% fewer ms/token than the chain as run)")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("logs", nargs="+", help="server or CLI log(s), '-' for stdin")
+    ap.add_argument("logs", nargs="*", help="server or CLI log(s), '-' for stdin")
+    ap.add_argument("--trace", nargs="+", metavar="FILE",
+                    help="STRATA_SPEC_TRACE CSV(s): replay the rounds under the per-round sibling rule (Stage 0b)")
+    ap.add_argument("--theta-min", type=float, default=0.20, help="--trace: the theta grid's first value (0.20)")
+    ap.add_argument("--theta-max", type=float, default=0.90, help="--trace: the theta grid's last value (0.90)")
+    ap.add_argument("--theta-step", type=float, default=0.05, help="--trace: the theta grid's step (0.05)")
     ap.add_argument("--s-table", default=str(DEF_S_TABLE), help="measured s(T), .tree-notes format")
     ap.add_argument("--expert-extra", type=float, default=0.30,
                     help="tree window's expert-union penalty, a fraction of what its rows cost (default 0.30)")
@@ -242,10 +443,17 @@ def main() -> int:
     ap.add_argument("--max-branch-rows", type=int, default=4,
                     help="rows the best branch may spend (1: leaves only, no fork)")
     ap.add_argument("--h-prior", type=float, default=0.0, help="h where none was measured")
-    ap.add_argument("--margin", type=float, default=0.10, help="Gate 0's margin over the best chain")
+    ap.add_argument("--margin", type=float, default=None,
+                    help="the gate's margin: --trace 0.03 fewer ms/token, a log 0.10 more tokens")
     ap.add_argument("--json", action="store_true", help="the numbers as JSON")
     a = ap.parse_args()
 
+    if a.trace:   # Stage 0b: round by round, from the trace
+        return trace_main(a)
+    if not a.logs:
+        raise SystemExit("nothing to read: name a log, or --trace FILE (see the docstring)")
+    if a.margin is None:
+        a.margin = 0.10
     counts, suffix_rate = read_log(a.logs)
     if not counts:
         raise SystemExit("no 'spec depth' lines in the input: run with STRATA_SPEC_DEPTH=1 STRATA_MTP_TOP2=1")
