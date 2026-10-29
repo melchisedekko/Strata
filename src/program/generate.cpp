@@ -1143,6 +1143,26 @@ void extra_sources_append(const int32_t* t, size_t n) {
     for (auto& src : strata::spec::extra_draft_sources()) src->append(t, n);
 }
 
+// STRATA_SPEC_COST_TABLE="T1,T2,..;T1,T2,..;T1,..": measured round costs (ms) of the 3 context buckets (< 6K, < 24K,
+// longer) as the cost model's starting point, worth 6 rounds each; the policy keeps learning from its own rounds, so
+// a seeded width is a prior, not a fixed cost. One list seeds the first bucket only.
+void seed_cost_table(strata::spec::DraftPolicy& policy) {
+    const char* tab = std::getenv("STRATA_SPEC_COST_TABLE");
+    if (tab == nullptr || tab[0] == '\0') return;
+    double ms[strata::spec::DraftPolicy::kMaxT] = {};
+    int n = 0, bucket = 0;
+    for (const char* q = tab; *q != '\0' && bucket < strata::spec::DraftPolicy::kCtxBuckets;) {
+        if (n < strata::spec::DraftPolicy::kMaxT) ms[n++] = std::atof(q);
+        while (*q != '\0' && *q != ',' && *q != ';') ++q;
+        const bool end_list = *q == ';' || *q == '\0';
+        if (*q != '\0') ++q;
+        if (end_list) {
+            policy.seed_costs(ms, n, 6.0, bucket++);
+            n = 0;
+        }
+    }
+}
+
 bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) {
     out.clear();
     std::string text(s);
@@ -11289,6 +11309,7 @@ int main(int argc, char** argv) {
         const bool spec_cost = [] { const char* v = std::getenv("STRATA_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
+        if (spec_cost) seed_cost_table(policy);   // (the CLI loop seeds the same way)
         policy.set_robust(spec_cost);
         if (spec_cost && use_mtp)
             mtp.set_chain_rule([&](int idx, float pj) {
@@ -16611,21 +16632,7 @@ int main(int argc, char** argv) {
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // STRATA_SPEC_COST: the window the cost-aware rule kept in the MTP chain just drafted
-        if (const char* tab = std::getenv("STRATA_SPEC_COST_TABLE"); spec_cost && tab != nullptr && tab[0] != '\0') {
-            // "T1,T2,..;T1,T2,..;T1,..": the row costs of the 3 context buckets (< 6K, < 24K, longer); one list seeds the first
-            double ms[strata::spec::DraftPolicy::kMaxT] = {};
-            int n = 0, bucket = 0;
-            for (const char* q = tab; *q != '\0' && bucket < strata::spec::DraftPolicy::kCtxBuckets;) {
-                if (n < strata::spec::DraftPolicy::kMaxT) ms[n++] = std::atof(q);
-                while (*q != '\0' && *q != ',' && *q != ';') ++q;
-                const bool end_list = *q == ';' || *q == '\0';
-                if (*q != '\0') ++q;
-                if (end_list) {
-                    policy.seed_costs(ms, n, 6.0, bucket++);
-                    n = 0;
-                }
-            }
-        }
+        if (spec_cost) seed_cost_table(policy);
         policy.set_robust(spec_cost);
         if (spec_cost && use_mtp)
             mtp.set_chain_rule([&](int idx, float pj) {
