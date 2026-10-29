@@ -18,12 +18,19 @@
 
 namespace strata::kernels {
 
-/// The widest verify window: the last accepted token and up to kVerifyMaxT - 1 drafts.  Only the suffix drafter's
-/// drafts (prompt lookup, --spec 9..12) fill the rows past kMtpMaxT: the MTP's own windows stop there.
+/// The widest verify window a token GROUP holds: the last accepted token and up to kVerifyMaxT - 1 drafts.  The
+/// per-group kernels, the CPU experts and the drafter keep this many rows; a window past it (--lookup-max-t) runs as
+/// two token groups of at most half the window each (record_window).  Only the suffix drafter's drafts (prompt
+/// lookup, --spec 9..12) fill the rows past kMtpMaxT: the MTP's own windows stop there.
 inline constexpr int kVerifyMaxT = 12;
 /// The MTP drafter's widest window.  Its captured graphs, its step and round exec arrays and chain_launch are built
 /// for this many rows, so neither --mtp-max-t nor --spec raises it (see docs/DETAILS.md, "Draft layer").
 inline constexpr int kMtpMaxT = 8;
+/// --lookup-max-t: the longest one-conversation window (a prompt-lookup window), the widest a Verifier is sized for.
+/// A window past kVerifyMaxT runs as two token groups (the --spec-split layout: 16 rows are two groups of 8, 13 rows
+/// 7 + 6), so every per-group kernel, the CPU experts and the drafter keep their rows; only the window-wide parts
+/// (staging, head, commit) take more.  Batch and pipelined windows stay at kVerifyMaxT.
+inline constexpr int kVerifyLongT = 16;
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise

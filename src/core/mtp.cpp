@@ -1568,7 +1568,9 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     }
 #endif
     const OnDevice on_device(device_);
-    if (T < 1 || T > strata::kernels::kVerifyMaxT || a < 0 || a >= T) {
+    // up to kVerifyLongT rows: a lookup window (--lookup-max-t) is that wide, and the rows past max_t_ are caught up
+    // through the prompt pass below (catch_up_wide)
+    if (T < 1 || T > strata::kernels::kVerifyLongT || a < 0 || a >= T) {
         err = "mtp: draft arguments out of range";
         return false;
     }
@@ -1773,6 +1775,14 @@ int MtpDrafter::catch_up_wide(int T, const int32_t* tokens, int64_t p, int a, st
                           false))
         return -1;
     return w;
+}
+
+// --lookup-max-t: the draft round for a window of up to kVerifyLongT rows (T may pass max_t()).  draft() catches the
+// rows its graphs have no room for through the prompt pass itself (catch_up_wide) and then runs the round on max_t_
+// of the window's rows, so a wider window needs no second path: the call sites that ask for one say so here.
+bool MtpDrafter::draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                            float* probs, float min_p, int* n_drafts) {
+    return draft(T, tokens, p, a, drafts, err, probs, min_p, n_drafts);
 }
 
 bool MtpDrafter::stage_source_R(int T, int row0, std::string& err) {

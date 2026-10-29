@@ -323,6 +323,20 @@ against ~68 ms for a round, the same at 0, 16K and 100K of context. Verification
 holds the same drafts it would hold in any other - so the output differs from a narrower window's only by the grouping
 caveat below.
 
+`--lookup-max-t 16` (opt-in, CUDA and HIP) raises that ceiling: a prompt-lookup window may then hold 13-16 tokens.
+`--lookup-sizes 7,8,12,16` says which widths a lookup may pick; without it the policy uses the MTP's cap plus one and
+two (`--mtp-max-t` + 1, + 2), 12 and `--lookup-max-t` itself, because each width it may pick costs its own verify
+graph (20-35 MiB of VRAM) and a capture the first time it is used. A window past 12 tokens runs as two token groups of
+at most 8 rows each - the same layout `--spec-split` uses - so the per-row kernels, the CPU expert rows and the draft
+layer keep their widths and only the window-wide parts (staging, the head, the commit) take more. The draft policy
+prices 13-16 like any other width: a width with no measurement is tried a few times, then its own measured cost
+decides, so an untested width cannot be priced out of use by a guess. A width whose graph does not fit is dropped with
+a line in the log and the next smaller width is used.
+
+The flag does not change what `--spec` and `--mtp-max-t` mean. `--spec 12 --mtp-max-t 6 --lookup-max-t 16` keeps the
+MTP's windows at 6 rows and lets a lookup window reach 16. With `--spec 12 --lookup-max-t 16` alone the MTP's windows
+stay at the 8 rows its graphs hold, as they already did above `--spec 8`: only the lookup ceiling rises.
+
 **Reproducible output.** With the IQ models the CPU rounds one-token expert groups and multi-token groups differently, so the
 same prompt at temperature 0 can end in a different, equally good answer when drafting, cache state or a resumed conversation
 differ. `STRATA_IQ_MT_MIN=1` uses the multi-token kernels for every group, so the answer no longer depends on drafting (IQ3_S

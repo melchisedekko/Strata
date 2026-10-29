@@ -107,6 +107,12 @@ public:
     bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
+    /// --lookup-max-t: the drafter's entry point for a window of up to kVerifyLongT rows (T may pass max_t()).  It is
+    /// draft(): the rows the round's graphs have no room for are caught up through the prompt pass there
+    /// (catch_up_wide) and the round keeps max_t_ of them, so the drafter's K/V holds every accepted cell.
+    bool draft_long(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
+                    float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
+
     /// The first round: one cell (`cell`) from `R_row` (device) and `token` -> T-1 drafts.
     /// STRATA_SPEC_COST: called after each draft step with (index, probability) instead of the `min_p` test; false ends the chain.
     /// Also called once for the last step of a chain that reached its length (so the rule sees every draft). Empty: min_p decides.
