@@ -820,6 +820,7 @@ db56cda746599fe8a3c6f702b69c560fb1607fa453ce4375b61d57a97157c281  ./logs/tmp_scr
 daf14eb8cc9b8f4547cc6af07fd84c46bed53cc476bcaed1a98572484bd331bd  ./logs/tmp_scratch/survey_sync_dirs.py
 29af64d21ea90f1cfd54980d30264f2ee023d1b52b1a5ab378e5f68ab49a98ec  ./logs/tmp_scratch/sv.py
 c9b02c0390a06523f0c30fbc210f46b5b9d5d41bbc09ddfbc7b273d554cd4e2c  ./logs/tmp_scratch/sync_out.txt
+7ecc6a0954e8ff6666ac4f87ec5d54d4c72ffd19712c1330c9e3fec29e79fa79  ./logs/tmp_scratch/sync_probe.py
 a5d92ce8f617696778e225de6658180649143fec3792c5cfef84170641f2d06e  ./logs/tmp_scratch/t.cpp
 b952d6bf2f386007ee0b03f0d3f49392f38dba8b95385790197f4b4da1d0a1bf  ./logs/tmp_scratch/t_syn.md
 528a805738f27f6fb6668e390702b124f3f5b4421d0f9774c0f111e524287e05  ./logs/tmp_scratch/t_tf.md
