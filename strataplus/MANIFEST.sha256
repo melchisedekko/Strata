@@ -621,7 +621,7 @@ cc1651a3b86537efa2636a2c8038d306915f5ab3dbae99af31d854da6393f5fe  ./logs/tmp_scr
 fe95bac719451eb67d0219361ee4201269431873ecf3e66b4b273dda9f09d5b8  ./logs/tmp_scratch/i25618.json
 a1d2905e41a833a986a6e295307f3ea094b45cd9f0a5cd0e8d15e1c7c494439f  ./logs/tmp_scratch/i27407.json
 78051fff23d51082cf19e150e2593b2eb268cfad8acfdb70379bf480863a40ec  ./logs/tmp_scratch/im.txt
-a2a2e4b4cd704329a7a3611c4682e668492285a12acb219a7b29233036542bf7  ./logs/tmp_scratch/inspect_sync.py
+a59242531d2eae3f2db83a159013bd27ba9cfa0c5272d81d0bb7d2e0fcda05b7  ./logs/tmp_scratch/inspect_sync.py
 e6fb174be95e806735f06faf2fbc2ba219a87d27f5c6d7e1ceae93c67a1d6ee1  ./logs/tmp_scratch/inspect_sync2.py
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./logs/tmp_scratch/iq_kernels-gfx1100-331684.out
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./logs/tmp_scratch/iq_kernels-gfx1201-dd0ebd.out
@@ -778,6 +778,7 @@ bd1db6a3cbadbf527f3af008a9f03e91935ee4e4df9057288c7fbba2b22d37a0  ./logs/tmp_scr
 479df3ec7ecb433e7fb635ea8d6650de687fce616ccdb9490acd345d5330db9e  ./logs/tmp_scratch/sc_names.txt
 b68f8cf936d6d058fe241498e46db43de87bb16379ef7465c28f53da45cc197c  ./logs/tmp_scratch/sc_nums.txt
 106f0ba4ae0253bfbed00fec64ac25d608f92985b3866ae145770b81e31025f1  ./logs/tmp_scratch/scan_branches.py
+4076fd4e15742daf46514f4199a6af983830967d51d58635a4b9ae5a168eddc5  ./logs/tmp_scratch/scan_new.py
 5e40b133e1d73763e2c63b44f8b740c89003d2f90813ef52c6ee65774006b1c0  ./logs/tmp_scratch/sch.txt
 bf0b96007c2c72b5d9a846582fd419f65c1ac8fa9470850718be49fd6378d407  ./logs/tmp_scratch/scout_patch_support.md.bak
 1fea5e1a648886f3b3b121707a483b4005a2e8ce90a0d5d7c03d434513114d6b  ./logs/tmp_scratch/scout_patch_support.md.bak2
@@ -836,7 +837,7 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./logs/tmp_scr
 4f457c10c3ed3a5e25f4212d5a4d39176f48f67d9d13502d0db7ee3319dcdccc  ./logs/tmp_scratch/strataplus-sync-20261203-201710.out
 7760adde8f262ae9e56fccdcb300672506a9f38f9a14cbab8674f537855a3f89  ./logs/tmp_scratch/strataplus-sync-20261204-0023.out
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./logs/tmp_scratch/strataplus-sync-20261204-0216.err
-e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./logs/tmp_scratch/strataplus-sync-20261204-0216.out
+192a088ae6b7f13ffa7370ee9cb3be48f59a6f286ce0567d656a445b3e8bdf77  ./logs/tmp_scratch/strataplus-sync-20261204-0216.out
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./logs/tmp_scratch/strataplus-sync-err-697517.txt
 e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./logs/tmp_scratch/strataplus-sync-err.txt
 9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa  ./logs/tmp_scratch/strataplus-sync-exit.txt
