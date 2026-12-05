@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
-import re, subprocess, pathlib
+import os, pathlib, subprocess
+
+token = os.environ.get("GITHUB_TOKEN") or ""
 
 def run(cmd, cwd=None):
-    r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
-    return r.returncode, r.stdout, r.stderr
+    p = subprocess.run(cmd, cwd=cwd, shell=True, text=True, capture_output=True)
+    out = (p.stdout or "")
+    err = (p.stderr or "")
+    if token:
+        out = out.replace(token, "[REDACTED]")
+        err = err.replace(token, "[REDACTED]")
+    return p.returncode, out, err
 
-print("===== COMMIT =====")
-code, out, err = run("git show --stat --format=fuller 4a12e290", cwd="/workspace/strataplus-backup")
-print(out)
-if err:
-    print("ERR:", err)
+def show(title, cmd, cwd=None):
+    print("=" * 8, title, "=" * 8)
+    code, out, err = run(cmd, cwd=cwd)
+    print(out.rstrip())
+    if err.strip():
+        print("ERR:", err.rstrip())
+    print("exit:", code)
+    print()
 
-print("===== COMMIT META =====")
-code, out, _ = run("git log -1 --format='%H%n%s%n%an %ae%n%ci' 4a12e290", cwd="/workspace/strataplus-backup")
-print(out)
+for candidate in [
+    "/workspace/strataplus-backup",
+    "/workspace/strataplus-backup/strataplus",
+    "/workspace/strata-src",
+]:
+    code, out, err = run(f"test -d {candidate}/.git && echo YES || echo NO")
+    print(f"GITROOT {candidate}: {out.strip()}")
 
-p = pathlib.Path("/workspace/strataplus-backup/strataplus/SKIPPED.md")
-if p.exists():
-    print("===== SKIPPED.md (first 100 lines) =====")
-    print("\n".join(p.read_text(errors="replace").splitlines()[:100]))
-
-print("===== script config (first 220 matching lines) =====")
-script = pathlib.Path("/workspace/strataplus-backup/sync.sh").read_text(errors="replace")
-for i, line in enumerate(script.splitlines()[:250], 1):
-    if re.search(r"(BRANCHES|SRC|DEST|FORK|REMOTE|OWNER|REPO|ARTIFACT|WORKTREE|GIT_DIR|PUSH|SOURCE)", line, re.I) and "TOKEN" not in line.upper():
-        print(f"{i}: {line}")
+print()
+show("workspace top", "ls -la /workspace | sed -n '1,80p'")
