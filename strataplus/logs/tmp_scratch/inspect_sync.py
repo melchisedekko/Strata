@@ -1,25 +1,27 @@
 #!/usr/bin/env python3
-import os, re, subprocess
+import re, subprocess, pathlib
 
-def redact(s: str) -> str:
-    tok = os.environ.get("GITHUB_TOKEN") or ""
-    if tok:
-        s = s.replace(tok, "[REDACTED]")
-    s = re.sub(r"ghp_[A-Za-z0-9_]{20,}", "[REDACTED]", s)
-    s = re.sub(r"github_pat_[A-Za-z0-9_]{20,}", "[REDACTED]", s)
-    return s
+def run(cmd, cwd=None):
+    r = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True)
+    return r.returncode, r.stdout, r.stderr
 
-def run(cmd, cwd="/workspace/strataplus-backup"):
-    p = subprocess.run(cmd, cwd=cwd, shell=True, text=True, capture_output=True)
-    out = p.stdout
-    if p.stderr:
-        out += "\nSTDERR:\n" + p.stderr
-    print("======= $", cmd, "(exit", p.returncode, ") =======")
-    print(redact(out).rstrip())
-    print()
+print("===== COMMIT =====")
+code, out, err = run("git show --stat --format=fuller 4a12e290", cwd="/workspace/strataplus-backup")
+print(out)
+if err:
+    print("ERR:", err)
 
-run("git log -1 --format=fuller e0aff881")
-run("git show --stat --format=medium e0aff881")
-run("git branch -a")
-run("git ls-remote --heads origin")
-run("find /workspace -maxdepth 3 -name .git -type d")
+print("===== COMMIT META =====")
+code, out, _ = run("git log -1 --format='%H%n%s%n%an %ae%n%ci' 4a12e290", cwd="/workspace/strataplus-backup")
+print(out)
+
+p = pathlib.Path("/workspace/strataplus-backup/strataplus/SKIPPED.md")
+if p.exists():
+    print("===== SKIPPED.md (first 100 lines) =====")
+    print("\n".join(p.read_text(errors="replace").splitlines()[:100]))
+
+print("===== script config (first 220 matching lines) =====")
+script = pathlib.Path("/workspace/strataplus-backup/sync.sh").read_text(errors="replace")
+for i, line in enumerate(script.splitlines()[:250], 1):
+    if re.search(r"(BRANCHES|SRC|DEST|FORK|REMOTE|OWNER|REPO|ARTIFACT|WORKTREE|GIT_DIR|PUSH|SOURCE)", line, re.I) and "TOKEN" not in line.upper():
+        print(f"{i}: {line}")
