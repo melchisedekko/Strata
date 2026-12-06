@@ -390,7 +390,10 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
         group_id_.clear();
         if (!layers_present_[(size_t)layer]) return true;
         // Filter to rows this helper owns and that are still CPU candidates (kind -1 / no primary res).
+        // Skip the Unix round-trip entirely when nothing on this layer is ours — that IPC was the
+        // main reason --expert-cache-barco 64 was slower than baseline (~95% 6800 hits).
         std::vector<int32_t> filtered_ids((size_t)n);
+        int64_t n_cand = 0;
         for (int64_t i = 0; i < n; ++i) {
             filtered_ids[(size_t)i] = -1;
             const int32_t e = ids[i];
@@ -399,7 +402,22 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
                 continue;
             if (!holds(layer, e)) continue;
             filtered_ids[(size_t)i] = e;
+            ++n_cand;
         }
+        if (n_cand == 0) return true;
+        // Unix-socket + rusticl sync is ~0.3 ms best-case and several ms under load. A single
+        // decode expert is faster on the AVX CPU pool; only pay the helper when the batch is
+        // large enough (prefill windows / multi-hit layers). STRATA_BARCO_MIN_OWNED (default 4)
+        // and STRATA_BARCO_MIN_TOK (default 2) leave tiny batches on the CPU.
+        static const int64_t min_owned = [] {
+            const char* v = std::getenv("STRATA_BARCO_MIN_OWNED");
+            return v && v[0] ? (int64_t)std::atol(v) : 4;
+        }();
+        static const int64_t min_tok = [] {
+            const char* v = std::getenv("STRATA_BARCO_MIN_TOK");
+            return v && v[0] ? (int64_t)std::atol(v) : 2;
+        }();
+        if (n_cand < min_owned || n_tok < min_tok) return true;
         std::vector<uint8_t> got_owned;
         if (!barco_session_.begin((int32_t)layer, (int32_t)n_tok, (int32_t)k, filtered_ids.data(), x,
                                   got_owned, original_row_, err)) {

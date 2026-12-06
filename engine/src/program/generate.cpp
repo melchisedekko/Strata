@@ -7107,6 +7107,37 @@ int main(int argc, char** argv) {
                                      "behind rank %zu (the peer's)\n", f, n_moved, at, fill);
             }
         }
+        // Barco chipStar helper: STRATA_BARCO_HOT=<f> (default 0.20 when --expert-cache-barco is set) moves a
+        // share of the hot ranks behind the primary's fill so open_barco admits routed volume, not only the cold
+        // tail.  STRATA_BARCO_HOT=0 keeps the previous leftover-only placement.
+        if (o.expert_cache_barco > 0) {
+            const char* bh = std::getenv("STRATA_BARCO_HOT");
+            const double f = bh ? std::atof(bh) : 0.20;
+            const char* ba = std::getenv("STRATA_BARCO_HOT_AT");
+            const size_t at = std::min(profile.size(), (size_t)(ba ? std::atoll(ba) : 4000));
+            if (f > 0.0 && f < 1.0 && at > 0) {
+                std::vector<std::pair<int32_t, int32_t>> keep, moved;
+                for (size_t r = 0; r < at; ++r) {
+                    const bool to_barco = (int64_t)((double)(r + 1) * f) > (int64_t)((double)r * f);
+                    (to_barco ? moved : keep).push_back(profile[r]);
+                }
+                // Cap moved to the configured Barco slot budget so the primary keeps most of the hot set.
+                const size_t cap = o.expert_cache_barco_auto ? moved.size()
+                                                            : std::min(moved.size(), (size_t)o.expert_cache_barco);
+                if (moved.size() > cap) moved.resize(cap);
+                const size_t n_moved = moved.size();
+                std::vector<std::pair<int32_t, int32_t>> out;
+                out.reserve(profile.size());
+                out.insert(out.end(), keep.begin(), keep.end());
+                const size_t fill = std::min(profile.size(), at + n_moved);
+                out.insert(out.end(), profile.begin() + (long)at, profile.begin() + (long)fill);
+                out.insert(out.end(), moved.begin(), moved.end());
+                out.insert(out.end(), profile.begin() + (long)fill, profile.end());
+                profile.swap(out);
+                std::fprintf(stderr, "strata generate: STRATA_BARCO_HOT %.2f: %zu of the first %zu ranked pairs moved "
+                                     "behind rank %zu (Barco helper)\n", f, n_moved, at, fill);
+            }
+        }
         std::fprintf(stderr, "strata generate: profile %s: %zu ranked pairs, built for %lld slots\n",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
     }
