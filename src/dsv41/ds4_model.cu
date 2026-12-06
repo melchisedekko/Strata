@@ -985,6 +985,9 @@ struct Model::Impl {
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
+    bool stall_log = std::getenv("DS4_STALL_LOG") != nullptr;   // (the CPU lane says what it waits for after 5 s)
+    unsigned stall_said = 0;
+    std::atomic<int> sw_now{-1};   // (DS4_STALL_LOG: the MXFP4 swap in flight, layer * 100000 + expert * 10 + device)
     int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 8;   // windows up to this
     // lookahead: while layer L runs, the device guesses the next layer's picks (its gate on L's FFN input, the same
     // choice) and publishes them with L's routing; the CPU lane asks for the guessed experts it will read from the files
@@ -6158,9 +6161,14 @@ struct Model::Impl {
             cudaSetDevice(devs[(size_t) x.dev].id);
             cudaStream_t cs = copy_st[(size_t) x.dev];
             if (l.nm > 1) blob_to_half(l, sw_a, m, sw_h);
+            const double tsw = now_ms();
+            sw_now.store(l.il * 100000 + sw.in * 10 + x.dev);
             ok = cudaMemcpyAsync(x.vram_base + (size_t) l.spare_vram * unit(l), l.nm > 1 ? sw_h : sw_a, unit(l),
                                  cudaMemcpyHostToDevice, cs) == cudaSuccess &&
                  cudaStreamSynchronize(cs) == cudaSuccess;
+            sw_now.store(-1);
+            if (stall_log && now_ms() - tsw > 500)
+                std::fprintf(stderr, "ds4 swap: layer %d expert %d in on device %d took %.0f ms\n", l.il, sw.in, x.dev, now_ms() - tsw);
         }
         if (sw.ram >= 0) {   // `out` from its VRAM slot (each member its part) into the spare RAM slot
             bool got = ok;
@@ -6478,6 +6486,20 @@ struct Model::Impl {
                 cpu_relax();
                 if (std::chrono::steady_clock::now() - last > std::chrono::milliseconds(2))
                     std::this_thread::sleep_for(std::chrono::microseconds(20));
+                // DS4_STALL_LOG: 5 s without request `next` (idle, or a device that stopped before publishing it): what
+                // the ring holds, and the expert-cache copy under way
+                if (stall_log && std::chrono::steady_clock::now() - last > std::chrono::seconds(5) && stall_said != next) {
+                    stall_said = next;
+                    std::string ring;
+                    for (unsigned k = 0; k < kRing; ++k) {
+                        const unsigned v = *(volatile unsigned*) &reqs[k].seq;
+                        if (v + kRing > next) ring += " " + std::to_string(k) + ":" + std::to_string(v) + "/L" +
+                                                     std::to_string(layer_of[k].load()) + "/r" + std::to_string(*(volatile unsigned*) &resps[k].seq);
+                    }
+                    std::fprintf(stderr, "ds4 stall: the CPU lane waits 5 s for request %u (layer %d), %u issued; swap in flight %d; "
+                                         "ring (slot:seq/layer/answered):%s\n",
+                                 next, layer_of[next % kRing].load(), seq_issued, sw_now.load(), ring.c_str());
+                }
                 continue;
             }
             std::atomic_thread_fence(std::memory_order_acquire);
