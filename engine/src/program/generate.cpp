@@ -19816,6 +19816,12 @@ int main(int argc, char** argv) {
                 begin_before[(size_t) r] = remote_experts[(size_t) r].ms_begin();
                 wait_before[(size_t) r] = remote_experts[(size_t) r].ms_wait();
             }
+            const int64_t barco_computed_before = o.expert_cache_barco > 0 ? barco_experts.computed() : 0;
+            const int64_t barco_launches_before = o.expert_cache_barco > 0 ? barco_experts.launched_layers() : 0;
+            const uint64_t barco_compact_before = o.expert_cache_barco > 0 ? barco_experts.returned_bytes() : 0;
+            const uint64_t barco_full_before = o.expert_cache_barco > 0 ? barco_experts.full_row_bytes() : 0;
+            const double barco_begin_before = o.expert_cache_barco > 0 ? barco_experts.ms_begin() : 0;
+            const double barco_wait_before = o.expert_cache_barco > 0 ? barco_experts.ms_wait() : 0;
             cur = ids;
             const Clock::time_point r0 = Clock::now();
             Clock::time_point read_t0 = r0;   // where the prompt pass itself starts (after a park and a restore): the SSD tier's cost rule
@@ -24746,6 +24752,16 @@ int main(int argc, char** argv) {
                              (double) (remote_experts[(size_t) r].full_row_bytes() - full_before[(size_t) r]) / 1048576.0,
                              remote_experts[(size_t) r].ms_begin() - begin_before[(size_t) r],
                              remote_experts[(size_t) r].ms_wait() - wait_before[(size_t) r]);
+            if (o.expert_cache_barco > 0)
+                std::fprintf(stderr, "strata serve: Barco helper: %lld expert entries, %lld active layer launches, %.1f MiB returned "
+                                     "(%.1f MiB with full rows) in this request; host %.0f ms staging+launching, %.0f ms "
+                                     "waiting for it in this request\n",
+                             (long long)(barco_experts.computed() - barco_computed_before),
+                             (long long)(barco_experts.launched_layers() - barco_launches_before),
+                             (double)(barco_experts.returned_bytes() - barco_compact_before) / 1048576.0,
+                             (double)(barco_experts.full_row_bytes() - barco_full_before) / 1048576.0,
+                             barco_experts.ms_begin() - barco_begin_before,
+                             barco_experts.ms_wait() - barco_wait_before);
             if (prefill_helper_src) {
                 const uint64_t blobs = prefill_helper_src->helper_blobs(), bytes = prefill_helper_src->helper_bytes();
                 std::fprintf(stderr, "strata serve: prefill helper source: %lld blobs / %.1f MiB taken from a helper's "
