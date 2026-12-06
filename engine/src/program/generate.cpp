@@ -69,6 +69,7 @@
 #include "strata/core/pin_budget.hpp"
 #include "strata/core/uma_cache.hpp"
 #include "strata/core/remote_experts.hpp"
+#include "strata/core/barco_hip_helper_client.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -5514,6 +5515,20 @@ int main(int argc, char** argv) {
                      !o.layer_split.empty() ? "--layer-split (use one or the other)"
                                             : "--expert-cache-device1..3 (the peer tier already caches experts there)");
         return 2;
+    }
+
+    // Personal-fork path: out-of-process chipStar HIP helper on the Barco (ae:00 / polaris10).
+    // Does not replace --expert-cache-device1 yet; probes reachability so the ROCm process can see it.
+    if (const char* barco_sock = std::getenv("STRATA_BARCO_HELPER_SOCK")) {
+        std::string bname, berr;
+        uint32_t free_mib = 0;
+        if (!strata::core::barco::helper_probe(barco_sock, bname, free_mib, berr)) {
+            std::fprintf(stderr, "strata generate: STRATA_BARCO_HELPER_SOCK=%s unreachable: %s\n",
+                         barco_sock, berr.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: Barco chipStar helper OK name='%s' free_mib=%u sock=%s\n",
+                     bname.c_str(), free_mib, barco_sock);
     }
 
     if (o.native_flash_attn_short && o.max_context > 256) {
