@@ -921,6 +921,8 @@ struct Options {
     std::array<bool, 3> expert_cache_remote_auto{};
     bool remote_expert_opt = false; ///< optional optimization of the existing remote-expert decode path
     std::string expert_cache_remote_placement = "stripe"; ///< stripe experts or assign complete layers to CUDA1..3
+    int expert_cache_barco = 0; ///< out-of-process Barco chipStar helper (STRATA_BARCO_HELPER_SOCK)
+    bool expert_cache_barco_auto = false;
     bool expert_cache_cpu_order = false;
     /// **R4.2g.  ROUND 328 MEASURED THAT THE GLOBAL ADMISSION POLICY CANNOT WORK, AND THIS IS THE FIX.**
     /// The default policy hands out slots in arrival order from one counter shared by all 48 layers, so the
@@ -1478,6 +1480,8 @@ void usage() {
                  "  --expert-cache-device1 N|auto  fill CUDA1 with N experts or as many as fit\n"
                  "  --expert-cache-device2 N|auto  fill CUDA2 with more experts\n"
                  "  --expert-cache-device3 N|auto  fill CUDA3 with more experts\n"
+                 "  --expert-cache-barco N|auto  fill the out-of-process Barco chipStar helper (needs\n"
+                 "                       STRATA_BARCO_HELPER_SOCK); Q8_0/Q8_0 native experts only\n"
                  "  --remote-expert-opt   enable remote-expert decode optimizations (serve mode)\n"
                  "  --expert-cache-remote-placement stripe|layer  distribute expert ranks or whole\n"
                  "                       layers across CUDA1..3 (default: stripe)\n"
@@ -4162,6 +4166,11 @@ int main(int argc, char** argv) {
             o.expert_cache_remote_auto[r] = v == "auto";
             o.expert_cache_remote[r] = v == "auto" ? std::numeric_limits<int>::max() : std::atoi(v.c_str());
         }
+        else if (a == "--expert-cache-barco") {
+            const std::string v = next("--expert-cache-barco");
+            o.expert_cache_barco_auto = v == "auto";
+            o.expert_cache_barco = v == "auto" ? std::numeric_limits<int>::max() : std::atoi(v.c_str());
+        }
         else if (a == "--remote-expert-opt") o.remote_expert_opt = true;
         else if (a == "--expert-cache-remote-placement")
             o.expert_cache_remote_placement = next("--expert-cache-remote-placement");
@@ -5518,7 +5527,10 @@ int main(int argc, char** argv) {
     }
 
     // Personal-fork path: out-of-process chipStar HIP helper on the Barco (ae:00 / polaris10).
-    // Does not replace --expert-cache-device1 yet; probes reachability so the ROCm process can see it.
+    if (o.expert_cache_barco > 0 && !std::getenv("STRATA_BARCO_HELPER_SOCK")) {
+        std::fprintf(stderr, "strata generate: --expert-cache-barco requires STRATA_BARCO_HELPER_SOCK\n");
+        return 2;
+    }
     if (const char* barco_sock = std::getenv("STRATA_BARCO_HELPER_SOCK")) {
         std::string bname, berr;
         uint32_t free_mib = 0;
@@ -5527,8 +5539,9 @@ int main(int argc, char** argv) {
                          barco_sock, berr.c_str());
             return 2;
         }
-        std::fprintf(stderr, "strata generate: Barco chipStar helper OK name='%s' free_mib=%u sock=%s\n",
-                     bname.c_str(), free_mib, barco_sock);
+        std::fprintf(stderr, "strata generate: Barco chipStar helper OK name='%s' free_mib=%u sock=%s%s\n",
+                     bname.c_str(), free_mib, barco_sock,
+                     o.expert_cache_barco > 0 ? " (--expert-cache-barco)" : " (probe only)");
     }
 
     if (o.native_flash_attn_short && o.max_context > 256) {
@@ -10542,6 +10555,7 @@ int main(int argc, char** argv) {
     }
 
     std::array<strata::core::RemoteExperts, 3> remote_experts;
+    strata::core::RemoteExperts barco_experts;
     std::unique_ptr<strata::core::RemoteExpertOpt> remote_opt;
     if (o.remote_expert_opt && o.expert_cache_remote[0] > 0) remote_opt = std::make_unique<strata::core::RemoteExpertOpt>();
     const bool multi_remote = o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
@@ -10629,6 +10643,51 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Out-of-process Barco chipStar helper (Q8_0/Q8_0). Fills after CUDA remotes so claimed experts stay unique.
+    if (o.expert_cache_barco > 0) {
+        if (o.expert_cache <= 0 || profile.empty() || o.no_pool) {
+            std::fprintf(stderr, "strata generate: --expert-cache-barco needs --expert-profile, "
+                                 "a primary expert cache and the expert pool\n");
+            return 2;
+        }
+        const char* barco_sock = std::getenv("STRATA_BARCO_HELPER_SOCK");
+        std::vector<std::pair<int32_t, int32_t>> ranked = profile;
+        if (!stages.empty()) {
+            for (auto& st : stages)
+                for (const auto& pr : st->profile)
+                    if (st->cache.slot_of(pr.first, pr.second) < 0) ranked.push_back(pr);
+        }
+        if (o.expert_cache_barco_auto) {
+            std::vector<uint8_t> seen((size_t)g.n_layers * (size_t)g.n_expert, 0);
+            for (const auto& pair : ranked)
+                if (pair.first >= 0 && pair.first < g.n_layers && pair.second >= 0 && pair.second < g.n_expert)
+                    seen[(size_t)pair.first * (size_t)g.n_expert + (size_t)pair.second] = 1;
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    if (!seen[(size_t)l * (size_t)g.n_expert + (size_t)e])
+                        ranked.emplace_back((int32_t)l, (int32_t)e);
+        }
+        std::vector<uint8_t> claimed((size_t)g.n_layers * (size_t)g.n_expert, 0);
+        for (auto& st : stages)
+            for (const auto& pr : st->profile)
+                if (st->cache.slot_of(pr.first, pr.second) >= 0)
+                    claimed[(size_t)pr.first * (size_t)g.n_expert + (size_t)pr.second] = 1;
+        for (int r = 0; r < 3; ++r)
+            if (o.expert_cache_remote[(size_t)r] > 0)
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    for (int64_t e = 0; e < g.n_expert; ++e)
+                        if (remote_experts[(size_t)r].holds(l, (int32_t)e))
+                            claimed[(size_t)l * (size_t)g.n_expert + (size_t)e] = 1;
+        if (!barco_experts.open_barco(barco_sock, o.expert_cache_barco, g.n_layers, g.n_expert, ranked,
+                                      xcache, *srcp, claimed, err, o.expert_cache_barco_auto)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: Barco helper: %lld experts, %.2f GiB; "
+                             "results return through host IPC rows\n",
+                     (long long)barco_experts.resident(), barco_experts.gib());
+    }
+
     // ---- Multi-GPU: the second GPU's expert tier, filled with the ranked pairs the primary does not hold
     strata::core::PeerExperts peer;
     if (o.peer_device >= 1) {
@@ -10662,6 +10721,8 @@ int main(int argc, char** argv) {
     };
     for (int r = 0; r < 3; ++r) if (o.expert_cache_remote[(size_t) r] > 0)
         drive.d.remote[drive.d.remote_count++] = &remote_experts[(size_t) r];
+    if (o.expert_cache_barco > 0 && drive.d.remote_count < 4)
+        drive.d.remote[drive.d.remote_count++] = &barco_experts;
     drive.d.peer = peer.valid() ? &peer : nullptr;
     drive.d.hit_cpu_order = o.expert_cache_cpu_order;
     drive.d.split_rows = !o.no_split_rows;

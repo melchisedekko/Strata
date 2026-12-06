@@ -1,5 +1,6 @@
 #pragma once
 
+#include "strata/core/barco_hip_helper_client.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_source.hpp"
 
@@ -17,6 +18,7 @@ class RemoteExpertOpt;
 
 /// A static, profile-filled expert tier on another CUDA device. CUDA0 keeps all
 /// dense weights and state; results return through the existing pinned CPU rows.
+/// Personal-fork path: `open_barco` uses the out-of-process chipStar helper instead of a CUDA device.
 class RemoteExperts {
 public:
     RemoteExperts() = default;
@@ -31,6 +33,11 @@ public:
               const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source,
               std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false);
+    /// Out-of-process Barco helper (Q8_0/Q8_0 native experts). Requires STRATA_BARCO_HELPER_SOCK / sock_path.
+    bool open_barco(const char* sock_path, int slots, int64_t layers, int64_t experts,
+                    const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                    const ExpertCache& primary, ExpertSource& source,
+                    std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false);
     void close();
 
     /// `kind` is the primary verifier's classification (-1 = CPU candidate),
@@ -40,18 +47,25 @@ public:
                std::string& err);
     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
     /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
-    bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
+    bool holds(int64_t layer, int32_t expert) const {
+        if (barco_) {
+            const size_t idx = (size_t)layer * (size_t)n_expert_ + (size_t)expert;
+            return idx < barco_slot_.size() && barco_slot_[idx] >= 0;
+        }
+        return cache_.slot_of(layer, expert) >= 0;
+    }
     bool optimized_decode() const { return remote_opt_ != nullptr; }
     bool finish(float* out, std::string& err);
-    int64_t resident() const { return cache_.resident(); }
+    int64_t resident() const { return barco_ ? barco_resident_ : cache_.resident(); }
     int64_t computed() const { return computed_; }
     int64_t launched_layers() const { return launched_layers_; }
-    double gib() const { return cache_.gib(); }
+    double gib() const { return barco_ ? barco_gib_ : cache_.gib(); }
     uint64_t returned_bytes() const { return returned_bytes_; }
     uint64_t full_row_bytes() const { return full_row_bytes_; }
     /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
     double ms_begin() const { return ms_begin_; }
     double ms_wait() const { return ms_wait_; }
+    bool barco() const { return barco_; }
 
     /// STRATA_PREFILL_HELPER_SOURCE (opt-in): copy up to `n` cached blobs into the host buffers `dst[i]`
     /// on this helper's own stream and wait.  `hit[i]` is set where this helper held (layer, expert); the
@@ -102,6 +116,14 @@ private:
     std::vector<int32_t> group_of_, group_id_;
     std::vector<int32_t> start_, dst_, tok_, original_row_;
     std::vector<unsigned long long> ptr_;
+
+    // Out-of-process Barco helper (chipStar); mutually exclusive with CUDA device_ >= 0.
+    bool barco_ = false;
+    barco::HelperSession barco_session_;
+    std::vector<int32_t> barco_slot_;   ///< layers*experts -> slot index or -1
+    int64_t barco_resident_ = 0;
+    double barco_gib_ = 0;
+    std::vector<float> barco_out_;      ///< compact rows from ExpertFinish
 };
 
 /// STRATA_PREFILL_HELPER_SOURCE (opt-in): the prompt path's view of the expert tiers, where a blob a helper

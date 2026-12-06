@@ -98,6 +98,19 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
 }
 
 void RemoteExperts::close() {
+    if (barco_) {
+        barco_session_.close();
+        barco_ = false;
+        barco_slot_.clear();
+        barco_resident_ = 0;
+        barco_gib_ = 0;
+        barco_out_.clear();
+        original_row_.clear();
+        layers_present_.clear();
+        owned_.clear();
+        n_expert_ = 0;
+        return;
+    }
     if (device_ < 0) return;
     DeviceScope scope(device_);
     if (scope.ok) {
@@ -131,6 +144,102 @@ void RemoteExperts::close() {
     d_ptr_ = nullptr;
     original_row_.clear();
     layers_present_.clear();
+}
+
+bool RemoteExperts::open_barco(const char* sock_path, int slots, int64_t layers, int64_t experts,
+                               const std::vector<std::pair<int32_t, int32_t>>& ranked,
+                               const ExpertCache& primary, ExpertSource& source,
+                               std::vector<uint8_t>& claimed, std::string& err, bool auto_size) {
+    close();
+    if (!sock_path || slots <= 0 || ranked.empty() || layers <= 0 || experts <= 0 ||
+        claimed.size() != (size_t)layers * (size_t)experts) {
+        err = "Barco experts: need sock, ranked experts and positive slot count";
+        return false;
+    }
+    if (!barco_session_.open(sock_path, err)) {
+        err = "Barco experts: " + err;
+        return false;
+    }
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native) {
+        err = "Barco experts: only native (GGUF) packs are supported";
+        barco_session_.close();
+        return false;
+    }
+    // Production Qwen4 trunk40: Q8_0/Q8_0. Refuse other layer formats for now.
+    for (const auto& pair : ranked) {
+        if (pair.first < 0 || pair.first >= layers) continue;
+        const auto& fmt = lay.fmt[(size_t)pair.first];
+        if (fmt.gu_type != 8 || fmt.d_type != 8) {
+            err = "Barco experts: only Q8_0/Q8_0 layers (got gu=" + std::to_string(fmt.gu_type) +
+                  " d=" + std::to_string(fmt.d_type) + ")";
+            barco_session_.close();
+            return false;
+        }
+    }
+    const int64_t H = strata::kernels::cpu::H;
+    const int64_t FF = strata::kernels::cpu::FF;
+    if (!barco_session_.config((uint32_t)H, (uint32_t)FF, 8, 8, err)) {
+        err = "Barco experts: " + err;
+        barco_session_.close();
+        return false;
+    }
+    const double free_gib = (double)barco_session_.free_mib() / 1024.0;
+    const uint64_t free_bytes = (uint64_t)barco_session_.free_mib() << 20;
+    uint64_t needed = 0;
+    std::vector<std::pair<int32_t, int32_t>> selected;
+    selected.reserve((size_t)std::min<int64_t>(slots, layers * experts));
+    std::vector<uint8_t> picked(claimed.size(), 0);
+    for (const auto& pair : ranked) {
+        if (pair.first < 0 || pair.first >= layers || pair.second < 0 || pair.second >= experts) continue;
+        const size_t index = (size_t)pair.first * (size_t)experts + (size_t)pair.second;
+        if (primary.slot_of(pair.first, pair.second) < 0 && !claimed[index] && !picked[index]) {
+            const uint64_t bytes = (lay.blob_bytes(pair.first) + 255) / 256 * 256;
+            if (auto_size && needed + bytes + (512ull << 20) > free_bytes) break;
+            selected.push_back(pair);
+            needed += bytes;
+            picked[index] = 1;
+            if ((int)selected.size() >= slots) break;
+        }
+    }
+    if (selected.empty()) {
+        err = auto_size ? "Barco experts: no unclaimed expert fits with 512 MiB free"
+                        : "Barco experts: no unclaimed experts remain";
+        barco_session_.close();
+        return false;
+    }
+    if (needed + (512ull << 20) > free_bytes) {
+        err = "Barco experts: slots leave less than 512 MiB free; reduce --expert-cache-barco";
+        barco_session_.close();
+        return false;
+    }
+    barco_slot_.assign((size_t)layers * (size_t)experts, -1);
+    layers_present_.assign((size_t)layers, 0);
+    int32_t slot = 0;
+    for (const auto& pair : selected) {
+        const uint8_t* blob = source.blob(pair.first, pair.second);
+        const size_t nbytes = (size_t)lay.blob_bytes(pair.first);
+        if (!blob || !barco_session_.admit(pair.first, pair.second, blob, nbytes, err)) {
+            err = "Barco experts: " + (err.empty() ? "admit failed" : err);
+            close();
+            return false;
+        }
+        barco_slot_[(size_t)pair.first * (size_t)experts + (size_t)pair.second] = slot++;
+        layers_present_[(size_t)pair.first] = 1;
+        claimed[(size_t)pair.first * (size_t)experts + (size_t)pair.second] = 1;
+    }
+    barco_ = true;
+    device_ = -100; // sentinel: not a CUDA device
+    n_expert_ = experts;
+    barco_resident_ = (int64_t)selected.size();
+    barco_gib_ = (double)needed / 1073741824.0;
+    owned_.resize(CAP);
+    original_row_.reserve(CAP);
+    computed_ = launched_layers_ = 0;
+    returned_bytes_ = full_row_bytes_ = 0;
+    ms_begin_ = ms_wait_ = 0;
+    (void)free_gib;
+    return true;
 }
 
 bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
@@ -269,6 +378,49 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
+    if (barco_) {
+        if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT ||
+            k != (int)strata::core::kCompiledGeometry.n_expert_used || layer < 0 ||
+            (size_t)layer >= layers_present_.size()) {
+            err = "Barco experts: invalid layer, routing width or window size";
+            return false;
+        }
+        std::fill(owned_.begin(), owned_.begin() + n, 0);
+        original_row_.clear();
+        group_id_.clear();
+        if (!layers_present_[(size_t)layer]) return true;
+        // Filter to rows this helper owns and that are still CPU candidates (kind -1 / no primary res).
+        std::vector<int32_t> filtered_ids((size_t)n);
+        for (int64_t i = 0; i < n; ++i) {
+            filtered_ids[(size_t)i] = -1;
+            const int32_t e = ids[i];
+            if ((kind && kind[i] != -1) || e < 0 || e >= n_expert_ ||
+                (primary_res && primary_res[(size_t)layer * (size_t)n_expert_ + (size_t)e] >= 0))
+                continue;
+            if (!holds(layer, e)) continue;
+            filtered_ids[(size_t)i] = e;
+        }
+        std::vector<uint8_t> got_owned;
+        if (!barco_session_.begin((int32_t)layer, (int32_t)n_tok, (int32_t)k, filtered_ids.data(), x,
+                                  got_owned, original_row_, err)) {
+            err = "Barco experts: " + err;
+            return false;
+        }
+        if (got_owned.size() < (size_t)n) {
+            err = "Barco experts: owned mask short";
+            return false;
+        }
+        for (int64_t i = 0; i < n; ++i) {
+            owned_[(size_t)i] = got_owned[(size_t)i];
+            if (owned_[(size_t)i]) ++computed_;
+        }
+        if (original_row_.empty()) return true;
+        barco_out_.assign(original_row_.size() * (size_t)H, 0.f);
+        ++launched_layers_;
+        returned_bytes_ += (uint64_t)original_row_.size() * H * sizeof(float);
+        full_row_bytes_ += (uint64_t)n * H * sizeof(float);
+        return true;
+    }
     if (n <= 0 || n > CAP || n_tok > strata::kernels::kWindowMaxT || k != (int) strata::core::kCompiledGeometry.n_expert_used || layer < 0 ||
         (size_t) layer >= layers_present_.size() || device_ < 0) {
         err = "CUDA" + std::to_string(device_) + " experts: invalid layer, routing width or window size";
@@ -359,6 +511,19 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
 }
 
 bool RemoteExperts::finish(float* out, std::string& err) {
+    if (barco_) {
+        if (original_row_.empty()) return true;
+        const auto w0 = std::chrono::steady_clock::now();
+        if (!barco_session_.finish(barco_out_.data(), barco_out_.size(), err)) {
+            err = "Barco experts: " + err;
+            return false;
+        }
+        ms_wait_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - w0).count();
+        for (size_t i = 0; i < original_row_.size(); ++i)
+            std::memcpy(out + (size_t)original_row_[i] * H, barco_out_.data() + i * H, (size_t)H * sizeof(float));
+        original_row_.clear();
+        return true;
+    }
     if (group_id_.empty()) return true;
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
@@ -394,6 +559,7 @@ bool RemoteExperts::finish(float* out, std::string& err) {
 bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* experts, uint8_t* const* dst,
                                       size_t n, uint8_t* hit, std::string& err) {
     std::fill(hit, hit + n, 0);
+    if (barco_) return true; // Barco blobs stay on the helper; prefill falls back to the file source
     if (device_ < 0 || read_stream_ == nullptr || n == 0) return true;
     const auto& lay = strata::kernels::cpu::expert_layout();
     DeviceScope scope(device_);

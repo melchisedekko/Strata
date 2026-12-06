@@ -20,6 +20,15 @@ enum class Msg : uint32_t {
   DownloadAck = 10,
   Free = 11,       // handle -> FreeAck
   FreeAck = 12,
+  // Qwen4 q4_lite native experts (Q8_0/Q8_0): RemoteExperts-shaped IPC
+  Config = 13,     // n_embd, n_ff, gu_type, d_type -> ConfigAck
+  ConfigAck = 14,
+  Admit = 15,      // i32 layer, i32 expert + blob bytes -> AdmitAck
+  AdmitAck = 16,   // u64 handle (device blob)
+  ExpertBegin = 17,// layer, n_tok, k, ids[], x[] -> ExpertBeginAck
+  ExpertBeginAck = 18, // owned mask + compact row map
+  ExpertFinish = 19,   // -> ExpertFinishAck + float rows
+  ExpertFinishAck = 20,
   Error = 255,     // utf-8 message
 };
 
@@ -54,8 +63,44 @@ struct DownloadPayload {
 struct FreePayload {
   uint64_t handle;
 };
+struct ConfigPayload {
+  uint32_t n_embd;
+  uint32_t n_ff;
+  uint32_t gu_type; // ggml type (8 = Q8_0)
+  uint32_t d_type;
+};
+struct AdmitPayload {
+  int32_t layer;
+  int32_t expert;
+  // followed by blob bytes (nbytes - sizeof(AdmitPayload))
+};
+struct AdmitAckPayload {
+  uint64_t handle;
+};
+struct ExpertBeginPayload {
+  int32_t layer;
+  int32_t n_tok;
+  int32_t k;
+  // followed by int32 ids[n_tok * k]
+  // followed by float x[n_tok * n_embd]
+};
+// ExpertBeginAck: u32 n_owned, u32 n_compact,
+//   uint8 owned[n_tok*k], int32 original_row[n_compact]
+// ExpertFinishAck: float out[n_compact * n_embd]
 #pragma pack(pop)
 
 inline constexpr const char* kDefaultSock = "/tmp/barco-hip-helper.sock";
+
+/// Q8_0 row bytes for `n` elements (ggml block_q8_0: half + 32 int8).
+inline uint64_t q8_0_row_bytes(uint32_t n) {
+  return (n % 32u == 0u) ? (uint64_t)(n / 32u) * 34ull : 0ull;
+}
+
+inline uint64_t q8_0_blob_bytes(uint32_t n_embd, uint32_t n_ff) {
+  const uint64_t gu = q8_0_row_bytes(n_embd);
+  const uint64_t d = q8_0_row_bytes(n_ff);
+  if (!gu || !d) return 0;
+  return 2ull * n_ff * gu + (uint64_t)n_embd * d;
+}
 
 } // namespace barco_helper
