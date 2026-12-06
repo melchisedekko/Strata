@@ -4396,6 +4396,22 @@ struct Model::Impl {
             err = "copying the CPU lane's experts from the model's files failed";
             return false;
         }
+        // DS4_DROP_COPIED=1: the copied experts' pages leave the page cache (POSIX_FADV_DONTNEED, as the VRAM ones' do
+        // above), so the same bytes are not held twice in RAM - the load read them through the cache (read ahead, then
+        // pread), and a cache that size makes the kernel reclaim and compact while the engine runs
+        if (const char* v = std::getenv("DS4_DROP_COPIED"); v != nullptr && std::atoi(v) != 0) {
+            const double td = now_ms();
+            double dropped = 0;
+            for (const Job& j : jobs) {
+                const Layer& l = L[(size_t) j.layer];
+                for (int r = 0; r < 3; ++r) {
+                    os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) j.e * l.mx_stride[r], mx_part_bytes(l, r), false);
+                    dropped += (double) mx_part_bytes(l, r);
+                }
+            }
+            std::fprintf(stderr, "ds4: the copied experts' file pages dropped from the page cache (%.1f GB asked) in %.1f s\n",
+                         dropped / 1e9, (now_ms() - td) / 1000.0);
+        }
         for (const Job& j : jobs) L[(size_t) j.layer].ram[(size_t) j.e] = j.slot;
         copy_mode = true;
         ram_held = (int) jobs.size();
