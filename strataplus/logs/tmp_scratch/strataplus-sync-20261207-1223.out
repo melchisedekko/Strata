@@ -1,3 +1,8 @@
 START=2026-12-07 12:23:54 CET
 AVVISO: 6 file di dati nuovi in quarantena (non pubblicati, da revisionare)
 AVVISO: 14 file esclusi per licenza rimossi dalla copia (non pubblicati)
+Commit: e09a16d5
+Push OK: refs/heads/strataplus-research refs/heads/strataplus-policy-local refs/heads/strataplus-pt12-measure -> https://github.com/melchisedekko/Strata.git
+OK: HEAD e09a16d5dfb1041afaa9d69df5b9ae58155686a8
+END=2026-12-07 12:24:22 CET
+EXIT=0
