@@ -1,0 +1,58 @@
+[
+  {
+    "name": "cursor/barco-chipstar-helper-2e61",
+    "commit": {
+      "sha": "ee8ca5ac518f1d3b6f9abff7a13f7743eebdd7a5",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/commits/ee8ca5ac518f1d3b6f9abff7a13f7743eebdd7a5"
+    },
+    "protected": false
+  },
+  {
+    "name": "feat/dsv41-engram-q5k",
+    "commit": {
+      "sha": "a02eddbb39cca91634d766b8b7415e281522e535",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/commits/a02eddbb39cca91634d766b8b7415e281522e535"
+    },
+    "protected": false
+  },
+  {
+    "name": "feat/hlw-window12",
+    "commit": {
+      "sha": "4cfe19b0bedfe0f95eda783f6bc1ed9ac44d1ef3",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/commits/4cfe19b0bedfe0f95eda783f6bc1ed9ac44d1ef3"
+    },
+    "protected": false
+  },
+  {
+    "name": "main",
+    "commit": {
+      "sha": "4cfe19b0bedfe0f95eda783f6bc1ed9ac44d1ef3",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/commits/4cfe19b0bedfe0f95eda783f6bc1ed9ac44d1ef3"
+    },
+    "protected": false
+  },
+  {
+    "name": "strataplus-policy-local",
+    "commit": {
+      "sha": "e467f6e2fd6f3cb8bcfd4bfba2d28c3105baa9fd",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/commits/e467f6e2fd6f3cb8bcfd4bfba2d28c3105baa9fd"
+    },
+    "protected": false
+  },
+  {
+    "name": "strataplus-pt12-measure",
+    "commit": {
+      "sha": "e441f3a1338075889b3b96132ae86ad8688263ce",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/commits/e441f3a1338075889b3b96132ae86ad8688263ce"
+    },
+    "protected": false
+  },
+  {
+    "name": "strataplus-research",
+    "commit": {
+      "sha": "d5cb8c1692be732c25a200bd3d00d97818a86ba1",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/commits/d5cb8c1692be732c25a200bd3d00d97818a86ba1"
+    },
+    "protected": false
+  }
+]
