@@ -97,8 +97,8 @@ void gg_cpu_set_iq256(int mode) { g_iq256 = mode; }
 // The rows are bit-identical, so taking them at every token count only changes the speed.
 static int min_tokens(int type) { return type == 21 ? 1 : type == 29 ? 1 : 2; }
 static bool own_ok(int type, int impl) {
-    static std::once_flag once[2][32];
-    static bool ok[2][32];
+    static std::once_flag once[3][32];
+    static bool ok[3][32];
     const int k = type & 31;
     std::call_once(once[impl][k], [&] {
         ok[impl][k] = false;
@@ -123,6 +123,7 @@ static bool own_ok(int type, int impl) {
             }
         }
         for (int nt : {1, 2, 3, 4, 5, 6, 8, 16, 33}) {
+            if (impl == 2 && nt != 1) break;   // (the exact one-token rows: one token only)
             std::vector<std::vector<uint8_t>> a((size_t) nt, std::vector<uint8_t>(ab));
             std::vector<const void*> ap((size_t) nt);
             std::vector<std::vector<float>> o0((size_t) nt, std::vector<float>(rows)), o1 = o0;
@@ -135,7 +136,8 @@ static bool own_ok(int type, int impl) {
                 p1[(size_t) t] = o1[(size_t) t].data();
                 for (int r = 0; r < rows; ++r) tc->vec_dot(n, &o0[(size_t) t][(size_t) r], 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);
             }
-            if (impl == 1) strata::kernels::cpu::iq512x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
+            if (impl == 2) strata::kernels::cpu::iq256_rows_exact_one(type, w.data(), rb, n, ap[0], p1[0], 0, rows);
+            else if (impl == 1) strata::kernels::cpu::iq512x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
             else strata::kernels::cpu::iq256x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);
             for (int t = 0; t < nt; ++t)
                 if (std::memcmp(o0[(size_t) t].data(), o1[(size_t) t].data(), rows * sizeof(float)) != 0) {
@@ -199,6 +201,23 @@ static bool want_512(int type, int nt) {
     if (type == 29) return nt >= 2 || fam >= 0x1A;
     return false;
 }
+// DS4_GG_EXACT1=1: ONE token of an IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S matrix on the main engine's exact one-token rows
+// (iq256_rows_exact_one: ggml-cpu's single-token AVX2 dot bit for bit, with AVX-VNNI and the grid gather where the core has them; the
+// rows behind STRATA_CPU_IQ_ALL_EXACT1 on the Qwen lane), instead of ggml's dot - which is where a decode's experts go, since a verify
+// window's tokens rarely share one of 384 experts.  Only where ggml-cpu is itself the AVX2 build and the CPU has no AVX-512 (the bits
+// match ggml's AVX2 dot, not its AVX-512 one), and each type checked bit for bit against the ggml-cpu in use at first use (own_ok).
+// Measured on a Core Ultra 9 285HX, one thread, one token, gate/up of an expert: IQ2_XXS 1.58 -> 0.54 ms, IQ2_S 1.41 -> 0.84 ms.
+static bool exact1(int type) {
+    static const bool on = [] {
+        const char* v = std::getenv("DS4_GG_EXACT1");
+        return v != nullptr && v[0] == '1' && v[1] == 0 && ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c() &&
+               !ggml_cpu_has_avx512() && strata::kernels::cpu::cpu_avx2_ok() && !strata::kernels::cpu::cpu_avx512_ok();
+    }();
+    if (!on || !strata::kernels::cpu::iq256_exact_one_supported(type) || !own_ok(type, 2)) return false;
+    static std::once_flag announced;
+    std::call_once(announced, [] { std::fprintf(stderr, "ds4: GATE=DS4_GG_EXACT1 active=1\n"); });
+    return true;
+}
 // 0: ggml-cpu's dot, 1: the AVX2 rows, 2: the AVX-512 rows
 static int use_iq256(int type, int nt) {
     if (g_iq256 < 0) {
@@ -215,6 +234,10 @@ static int use_iq256(int type, int nt) {
 }
 
 static void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
+    if (nt == 1 && exact1(type)) {
+        strata::kernels::cpu::iq256_rows_exact_one(type, w, rb, n, act[0], out[0], r0, r1);
+        return;
+    }
     if (nt > 0) {
         const int impl = use_iq256(type, nt);
         if (impl == 2) {

@@ -16,6 +16,11 @@ bool iq256_supported(int ggml_type) noexcept;
 void iq256_gu_rows_exact_one(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
                              const void* act, float* ff, int r0, int r1);
 
+/// out[r] = w_r . act for rows [r0, r1), one Q8_K activation: the same dot as iq256_gu_rows_exact_one, bit-identical to
+/// ggml-cpu's AVX2 single-token vec_dot, for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.  The caller checks AVX2 support.
+bool iq256_exact_one_supported(int ggml_type) noexcept;
+void iq256_rows_exact_one(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* act, float* out, int r0, int r1);
+
 /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.
 void iq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
                    int nt, float* const* ff, int r0, int r1);
