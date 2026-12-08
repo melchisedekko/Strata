@@ -1,0 +1,137 @@
+{
+  "sha": "d80d2f3374db73e185fc308409d54e2ebbce7081",
+  "node_id": "C_kwDOVX8LbNoAKGQ4MGQyZjMzNzRkYjczZTE4NWZjMzA4NDA5ZDU0ZTJlYmJjZTcwODE",
+  "commit": {
+    "author": {
+      "name": "melchisedekko",
+      "email": "melchisedekko@users.noreply.github.com",
+      "date": "2026-12-08T19:58:37Z"
+    },
+    "committer": {
+      "name": "melchisedekko",
+      "email": "melchisedekko@users.noreply.github.com",
+      "date": "2026-12-08T19:58:37Z"
+    },
+    "message": "dsv41: opt-in DS4_GG_EXACT1=1, one-token IQ2/IQ3 rows on the exact single-token AVX2 dot\n\nThe main engine's exact one-token rows (STRATA_CPU_IQ_ALL_EXACT1) as plain rows\n(iq256_rows_exact_one) for the DeepSeek CPU lane's separate gate / up / down,\nchecked bit for bit against ggml-cpu's dot at first use (own_ok impl 2).\n\nMeasured on a Core Ultra 9 285HX (ds4_gg_bench --expert, 22 threads, one token,\n2 GB of experts): 55-64 GB/s off, 59-64 GB/s on, bit-identical. ggml's dot\nalready reads at the RAM's speed there (a plain read 59 GB/s), so no gain:\nleft opt-in and off, not wired into a profile.\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>\nClaude-Session: https://claude.ai/code/session_01CXaNVc2MJCepzbEQwVN4C8",
+    "tree": {
+      "sha": "b6859063fa673cd60f84ce63ba273e5c172a205e",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/git/trees/b6859063fa673cd60f84ce63ba273e5c172a205e"
+    },
+    "url": "https://api.github.com/repos/melchisedekko/Strata/git/commits/d80d2f3374db73e185fc308409d54e2ebbce7081",
+    "comment_count": 0,
+    "verification": {
+      "verified": false,
+      "reason": "unsigned",
+      "signature": null,
+      "payload": null,
+      "verified_at": null
+    }
+  },
+  "url": "https://api.github.com/repos/melchisedekko/Strata/commits/d80d2f3374db73e185fc308409d54e2ebbce7081",
+  "html_url": "https://github.com/melchisedekko/Strata/commit/d80d2f3374db73e185fc308409d54e2ebbce7081",
+  "comments_url": "https://api.github.com/repos/melchisedekko/Strata/commits/d80d2f3374db73e185fc308409d54e2ebbce7081/comments",
+  "author": {
+    "login": "melchisedekko",
+    "id": 10241980,
+    "node_id": "MDQ6VXNlcjEwMjQxOTgw",
+    "avatar_url": "https://avatars.githubusercontent.com/u/10241980?v=4",
+    "gravatar_id": "",
+    "url": "https://api.github.com/users/melchisedekko",
+    "html_url": "https://github.com/melchisedekko",
+    "followers_url": "https://api.github.com/users/melchisedekko/followers",
+    "following_url": "https://api.github.com/users/melchisedekko/following{/other_user}",
+    "gists_url": "https://api.github.com/users/melchisedekko/gists{/gist_id}",
+    "starred_url": "https://api.github.com/users/melchisedekko/starred{/owner}{/repo}",
+    "subscriptions_url": "https://api.github.com/users/melchisedekko/subscriptions",
+    "organizations_url": "https://api.github.com/users/melchisedekko/orgs",
+    "repos_url": "https://api.github.com/users/melchisedekko/repos",
+    "events_url": "https://api.github.com/users/melchisedekko/events{/privacy}",
+    "received_events_url": "https://api.github.com/users/melchisedekko/received_events",
+    "type": "User",
+    "user_view_type": "public",
+    "site_admin": false
+  },
+  "committer": {
+    "login": "melchisedekko",
+    "id": 10241980,
+    "node_id": "MDQ6VXNlcjEwMjQxOTgw",
+    "avatar_url": "https://avatars.githubusercontent.com/u/10241980?v=4",
+    "gravatar_id": "",
+    "url": "https://api.github.com/users/melchisedekko",
+    "html_url": "https://github.com/melchisedekko",
+    "followers_url": "https://api.github.com/users/melchisedekko/followers",
+    "following_url": "https://api.github.com/users/melchisedekko/following{/other_user}",
+    "gists_url": "https://api.github.com/users/melchisedekko/gists{/gist_id}",
+    "starred_url": "https://api.github.com/users/melchisedekko/starred{/owner}{/repo}",
+    "subscriptions_url": "https://api.github.com/users/melchisedekko/subscriptions",
+    "organizations_url": "https://api.github.com/users/melchisedekko/orgs",
+    "repos_url": "https://api.github.com/users/melchisedekko/repos",
+    "events_url": "https://api.github.com/users/melchisedekko/events{/privacy}",
+    "received_events_url": "https://api.github.com/users/melchisedekko/received_events",
+    "type": "User",
+    "user_view_type": "public",
+    "site_admin": false
+  },
+  "parents": [
+    {
+      "sha": "a02eddbb39cca91634d766b8b7415e281522e535",
+      "url": "https://api.github.com/repos/melchisedekko/Strata/commits/a02eddbb39cca91634d766b8b7415e281522e535",
+      "html_url": "https://github.com/melchisedekko/Strata/commit/a02eddbb39cca91634d766b8b7415e281522e535"
+    }
+  ],
+  "stats": {
+    "total": 65,
+    "additions": 62,
+    "deletions": 3
+  },
+  "files": [
+    {
+      "sha": "46f4d264ade5db82cde4a430b7813df85129a8be",
+      "filename": "include/strata/kernels/cpu/iq_avx2.hpp",
+      "status": "modified",
+      "additions": 5,
+      "deletions": 0,
+      "changes": 5,
+      "blob_url": "https://github.com/melchisedekko/Strata/blob/d80d2f3374db73e185fc308409d54e2ebbce7081/include%2Fstrata%2Fkernels%2Fcpu%2Fiq_avx2.hpp",
+      "raw_url": "https://github.com/melchisedekko/Strata/raw/d80d2f3374db73e185fc308409d54e2ebbce7081/include%2Fstrata%2Fkernels%2Fcpu%2Fiq_avx2.hpp",
+      "contents_url": "https://api.github.com/repos/melchisedekko/Strata/contents/include%2Fstrata%2Fkernels%2Fcpu%2Fiq_avx2.hpp?ref=d80d2f3374db73e185fc308409d54e2ebbce7081",
+      "patch": "@@ -16,6 +16,11 @@ bool iq256_supported(int ggml_type) noexcept;\n void iq256_gu_rows_exact_one(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,\n                              const void* act, float* ff, int r0, int r1);\n \n+/// out[r] = w_r . act for rows [r0, r1), one Q8_K activation: the same dot as iq256_gu_rows_exact_one, bit-identical to\n+/// ggml-cpu's AVX2 single-token vec_dot, for IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S.  The caller checks AVX2 support.\n+bool iq256_exact_one_supported(int ggml_type) noexcept;\n+void iq256_rows_exact_one(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* act, float* out, int r0, int r1);\n+\n /// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.\n void iq256_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,\n                    int nt, float* const* ff, int r0, int r1);"
+    },
+    {
+      "sha": "07fb9e7445624c9ba204e059667269dc92b876d5",
+      "filename": "src/dsv41/ds4_gg_cpu.cpp",
+      "status": "modified",
+      "additions": 26,
+      "deletions": 3,
+      "changes": 29,
+      "blob_url": "https://github.com/melchisedekko/Strata/blob/d80d2f3374db73e185fc308409d54e2ebbce7081/src%2Fdsv41%2Fds4_gg_cpu.cpp",
+      "raw_url": "https://github.com/melchisedekko/Strata/raw/d80d2f3374db73e185fc308409d54e2ebbce7081/src%2Fdsv41%2Fds4_gg_cpu.cpp",
+      "contents_url": "https://api.github.com/repos/melchisedekko/Strata/contents/src%2Fdsv41%2Fds4_gg_cpu.cpp?ref=d80d2f3374db73e185fc308409d54e2ebbce7081",
+      "patch": "@@ -97,8 +97,8 @@ void gg_cpu_set_iq256(int mode) { g_iq256 = mode; }\n // The rows are bit-identical, so taking them at every token count only changes the speed.\n static int min_tokens(int type) { return type == 21 ? 1 : type == 29 ? 1 : 2; }\n static bool own_ok(int type, int impl) {\n-    static std::once_flag once[2][32];\n-    static bool ok[2][32];\n+    static std::once_flag once[3][32];\n+    static bool ok[3][32];\n     const int k = type & 31;\n     std::call_once(once[impl][k], [&] {\n         ok[impl][k] = false;\n@@ -123,6 +123,7 @@ static bool own_ok(int type, int impl) {\n             }\n         }\n         for (int nt : {1, 2, 3, 4, 5, 6, 8, 16, 33}) {\n+            if (impl == 2 && nt != 1) break;   // (the exact one-token rows: one token only)\n             std::vector<std::vector<uint8_t>> a((size_t) nt, std::vector<uint8_t>(ab));\n             std::vector<const void*> ap((size_t) nt);\n             std::vector<std::vector<float>> o0((size_t) nt, std::vector<float>(rows)), o1 = o0;\n@@ -135,7 +136,8 @@ static bool own_ok(int type, int impl) {\n                 p1[(size_t) t] = o1[(size_t) t].data();\n                 for (int r = 0; r < rows; ++r) tc->vec_dot(n, &o0[(size_t) t][(size_t) r], 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);\n             }\n-            if (impl == 1) strata::kernels::cpu::iq512x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);\n+            if (impl == 2) strata::kernels::cpu::iq256_rows_exact_one(type, w.data(), rb, n, ap[0], p1[0], 0, rows);\n+            else if (impl == 1) strata::kernels::cpu::iq512x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);\n             else strata::kernels::cpu::iq256x_rows(type, w.data(), rb, n, ap.data(), nt, p1.data(), 0, rows);\n             for (int t = 0; t < nt; ++t)\n                 if (std::memcmp(o0[(size_t) t].data(), o1[(size_t) t].data(), rows * sizeof(float)) != 0) {\n@@ -199,6 +201,23 @@ static bool want_512(int type, int nt) {\n     if (type == 29) return nt >= 2 || fam >= 0x1A;\n     return false;\n }\n+// DS4_GG_EXACT1=1: ONE token of an IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S matrix on the main engine's exact one-token rows\n+// (iq256_rows_exact_one: ggml-cpu's single-token AVX2 dot bit for bit, with AVX-VNNI and the grid gather where the core has them; the\n+// rows behind STRATA_CPU_IQ_ALL_EXACT1 on the Qwen lane), instead of ggml's dot - which is where a decode's experts go, since a verify\n+// window's tokens rarely share one of 384 experts.  Only where ggml-cpu is itself the AVX2 build and the CPU has no AVX-512 (the bits\n+// match ggml's AVX2 dot, not its AVX-512 one), and each type checked bit for bit against the ggml-cpu in use at first use (own_ok).\n+// Measured on a Core Ultra 9 285HX, one thread, one token, gate/up of an expert: IQ2_XXS 1.58 -> 0.54 ms, IQ2_S 1.41 -> 0.84 ms.\n+static bool exact1(int type) {\n+    static const bool on = [] {\n+        const char* v = std::getenv(\"DS4_GG_EXACT1\");\n+        return v != nullptr && v[0] == '1' && v[1] == 0 && ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c() &&\n+               !ggml_cpu_has_avx512() && strata::kernels::cpu::cpu_avx2_ok() && !strata::kernels::cpu::cpu_avx512_ok();\n+    }();\n+    if (!on || !strata::kernels::cpu::iq256_exact_one_supported(type) || !own_ok(type, 2)) return false;\n+    static std::once_flag announced;\n+    std::call_once(announced, [] { std::fprintf(stderr, \"ds4: GATE=DS4_GG_EXACT1 active=1\\n\"); });\n+    return true;\n+}\n // 0: ggml-cpu's dot, 1: the AVX2 rows, 2: the AVX-512 rows\n static int use_iq256(int type, int nt) {\n     if (g_iq256 < 0) {\n@@ -215,6 +234,10 @@ static int use_iq256(int type, int nt) {\n }\n \n static void dots(int type, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {\n+    if (nt == 1 && exact1(type)) {\n+        strata::kernels::cpu::iq256_rows_exact_one(type, w, rb, n, act[0], out[0], r0, r1);\n+        return;\n+    }\n     if (nt > 0) {\n         const int impl = use_iq256(type, nt);\n         if (impl == 2) {"
+    },
+    {
+      "sha": "923447ec730ea25e1c5aae687032af025396b5ee",
+      "filename": "src/kernels/cpu/iq_avx2.cpp",
+      "status": "modified",
+      "additions": 24,
+      "deletions": 0,
+      "changes": 24,
+      "blob_url": "https://github.com/melchisedekko/Strata/blob/d80d2f3374db73e185fc308409d54e2ebbce7081/src%2Fkernels%2Fcpu%2Fiq_avx2.cpp",
+      "raw_url": "https://github.com/melchisedekko/Strata/raw/d80d2f3374db73e185fc308409d54e2ebbce7081/src%2Fkernels%2Fcpu%2Fiq_avx2.cpp",
+      "contents_url": "https://api.github.com/repos/melchisedekko/Strata/contents/src%2Fkernels%2Fcpu%2Fiq_avx2.cpp?ref=d80d2f3374db73e185fc308409d54e2ebbce7081",
+      "patch": "@@ -488,6 +488,30 @@ void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_\n     }\n }\n \n+bool iq256_exact_one_supported(int type) noexcept {\n+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22;\n+}\n+\n+void iq256_rows_exact_one(int type, const uint8_t* w, size_t row_bytes, int n, const void* act, float* out, int r0, int r1) {\n+    const auto* y = (const block_q8_K*) act;\n+    const bool g = (iq256_variant() & kIq256Gather) != 0;\n+#if STRATA_AVXVNNI\n+    if (vnni_on()) {\n+        if (type == 16) vnni::rows_ggml_one<16>(w, row_bytes, n, y, out, r0, r1);\n+        else if (type == 17) vnni::rows_ggml_one<17>(w, row_bytes, n, y, out, r0, r1);\n+        else if (type == 18) g ? vnni::rows_ggml_one<118>(w, row_bytes, n, y, out, r0, r1) : vnni::rows_ggml_one<18>(w, row_bytes, n, y, out, r0, r1);\n+        else if (type == 21) g ? vnni::rows_ggml_one<121>(w, row_bytes, n, y, out, r0, r1) : vnni::rows_ggml_one<21>(w, row_bytes, n, y, out, r0, r1);\n+        else if (type == 22) g ? vnni::rows_ggml_one<122>(w, row_bytes, n, y, out, r0, r1) : vnni::rows_ggml_one<22>(w, row_bytes, n, y, out, r0, r1);\n+        return;\n+    }\n+#endif\n+    if (type == 16) plain::rows_ggml_one<16>(w, row_bytes, n, y, out, r0, r1);\n+    else if (type == 17) plain::rows_ggml_one<17>(w, row_bytes, n, y, out, r0, r1);\n+    else if (type == 18) g ? plain::rows_ggml_one<118>(w, row_bytes, n, y, out, r0, r1) : plain::rows_ggml_one<18>(w, row_bytes, n, y, out, r0, r1);\n+    else if (type == 21) g ? plain::rows_ggml_one<121>(w, row_bytes, n, y, out, r0, r1) : plain::rows_ggml_one<21>(w, row_bytes, n, y, out, r0, r1);\n+    else if (type == 22) g ? plain::rows_ggml_one<122>(w, row_bytes, n, y, out, r0, r1) : plain::rows_ggml_one<22>(w, row_bytes, n, y, out, r0, r1);\n+}\n+\n int iq256_variant() noexcept {\n     // STRATA_IQ256_GATHER=0/1 for every core; unset, where the calling thread's core gathers faster (per thread: a\n     // hybrid CPU's pool runs on P- and E-cores).  AVX-VNNI where cpu_avxvnni_ok().  The same bits either way."
+    },
+    {
+      "sha": "d51fa7ce509e395afc034f136d4b3253113ed838",
+      "filename": "src/kernels/cpu/iq_avx2_rows.inl",
+      "status": "modified",
+      "additions": 7,
+      "deletions": 0,
+      "changes": 7,
+      "blob_url": "https://github.com/melchisedekko/Strata/blob/d80d2f3374db73e185fc308409d54e2ebbce7081/src%2Fkernels%2Fcpu%2Fiq_avx2_rows.inl",
+      "raw_url": "https://github.com/melchisedekko/Strata/raw/d80d2f3374db73e185fc308409d54e2ebbce7081/src%2Fkernels%2Fcpu%2Fiq_avx2_rows.inl",
+      "contents_url": "https://api.github.com/repos/melchisedekko/Strata/contents/src%2Fkernels%2Fcpu%2Fiq_avx2_rows.inl?ref=d80d2f3374db73e185fc308409d54e2ebbce7081",
+      "patch": "@@ -78,6 +78,13 @@ void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const\n     }\n }\n \n+// out[r] = w_r . y for rows [r0, r1), one token, ggml-cpu's single-token AVX2 dot bit for bit (the DeepSeek CPU lane's\n+// separate gate / up / down matrices; gu_ggml_one above is the fused gate/up form of the same dot)\n+template <int TY> STRATA_ROWS_FN\n+void rows_ggml_one(const uint8_t* w, size_t row_bytes, int n, const block_q8_K* y, float* out, int r0, int r1) {\n+    for (int r = r0; r < r1; ++r) out[r] = row_dot_ggml_one<TY>(w + (size_t) r * row_bytes, n / QK_K, y);\n+}\n+\n template <int TY, int NT, bool EX = false> STRATA_ROWS_FN\n inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {\n     const int pf = prefetch_distance();"
+    }
+  ]
+}
