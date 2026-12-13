@@ -107,14 +107,14 @@ class LogprobEntries:
                 if not math.isfinite(lp) or not all(math.isfinite(v) for _, v in alts):
                     continue
                 b = self.raw(t)
-                e = {"token": self.inc.decode(b), "logprob": lp, "bytes": list(b),
+                e = {"token": self.inc.decode(b), "logprob": lp, "bytes": list(b), "id": t,
                      "top_logprobs": []}
                 if self.allowed:
                     alts = [(i, v) for i, v in alts if i in self.allowed]
                 for i, v in alts:
                     alt = self.raw(i)
                     e["top_logprobs"].append({"token": alt.decode("utf-8", "replace"),
-                                              "logprob": v, "bytes": list(alt)})
+                                              "logprob": v, "bytes": list(alt), "id": i})
                 if self.allowed:
                     e = self._renormalise(e, t, lp)
                 out.append(e)
