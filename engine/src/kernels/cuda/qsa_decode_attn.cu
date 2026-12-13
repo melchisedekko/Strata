@@ -28,22 +28,53 @@ constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 
+// From NoTensorStrata (2026-12-10, MIT): on AMD the K/V rows are read once - nontemporal loads keep them out of the
+// caches (STRATA_NO_NT_KV builds the plain loads) - and the wave reductions run as permlanex16 + DPP row_xmask, the
+// same xor-16/8/4/2/1 butterfly as the shuffles (bitwise the same sums), without the LDS round trip of __shfl_xor.
+#if defined(__HIPCC__) && !defined(STRATA_NO_NT_KV)
+#define STRATA_KV_NT(p) __builtin_nontemporal_load(p)
+#else
+#define STRATA_KV_NT(p) (*(p))
+#endif
+
 __device__ __forceinline__ float warp_sum(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    v += __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false));
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+#endif
 }
 __device__ __forceinline__ float warp_max(float v) {
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x168, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x162, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(v), 0x161, 0xf, 0xf, false)));
+    return v;
+#else
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
     return v;
+#endif
 }
 
 // 8 consecutive values of one cell's key or value row for KV head `kvh`, dimensions [d0, d0+8).
 // Per-format bodies; `load8` below is the KV_MODE dispatcher. value=false is the K side, true the V side.
 __device__ __forceinline__ void load8_f16(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
     const uint16_t* base = (value ? p.v_pool : p.k_pool) + row * HD + d0;
-    const uint4 raw = *reinterpret_cast<const uint4*>(base);
+    // nontemporal via two 8-byte integer loads (HIP rejects vector types on the NT builtin)
+    const long long lo = STRATA_KV_NT(reinterpret_cast<const long long*>(base));
+    const long long hi = STRATA_KV_NT(reinterpret_cast<const long long*>(base) + 1);
+    const uint4 raw = make_uint4((uint32_t) lo, (uint32_t) ((unsigned long long) lo >> 32),
+                                 (uint32_t) hi, (uint32_t) ((unsigned long long) hi >> 32));
     const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -315,25 +346,42 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
     float acc[G];
 #pragma unroll
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
-    for (int c = 0; c < n_here; ++c) {
-        if (srow[c] < 0) continue;   // masked above, weight 0
-        float v;
+    auto load_v_elem = [&](long long r_cell) -> float {
         if constexpr (KV_MODE == 0) {
-            v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
+            return __half2float(__ushort_as_half(STRATA_KV_NT(p.v_pool + r_cell * HD + t)));
         } else if constexpr (KV_MODE == 1) {
-            const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
-            v = Q8_CODE(p, p.v_q[srow[c] * HD + t]) * sc;
+            const float sc = __half2float(__ushort_as_half(STRATA_KV_NT(p.v_scale + r_cell * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP)));
+            return Q8_CODE(p, STRATA_KV_NT(p.v_q + r_cell * HD + t)) * sc;
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
             const int b = t / QK4_0;
             const int rem = t % QK4_0;
-            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + srow[c] * bytes_per_head) + b;
-            const float d = __half2float(__ushort_as_half(blk->d));
+            const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + r_cell * bytes_per_head) + b;
+            const float d = __half2float(__ushort_as_half(STRATA_KV_NT(reinterpret_cast<const uint16_t*>(&blk->d))));
             const int j = rem < 16 ? rem : (rem - 16);
-            const uint8_t byte = blk->qs[j];
+            const uint8_t byte = STRATA_KV_NT(blk->qs + j);
             const int nibble = (rem < 16) ? ((byte & 0x0F) - 8) : ((byte >> 4) - 8);
-            v = (float) nibble * d;
+            return (float) nibble * d;
         }
+    };
+    // four cells' V loads in flight together; the FMAs keep the cell order, so the sums are the same
+    int c = 0;
+    for (; c + 4 <= n_here; c += 4) {
+        const long long r0 = srow[c], r1 = srow[c + 1], r2 = srow[c + 2], r3 = srow[c + 3];
+        if ((r0 | r1 | r2 | r3) < 0) break;
+        const float v0 = load_v_elem(r0), v1 = load_v_elem(r1), v2 = load_v_elem(r2), v3 = load_v_elem(r3);
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c + 0], v0, acc[h]);
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c + 1], v1, acc[h]);
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c + 2], v2, acc[h]);
+#pragma unroll
+        for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c + 3], v3, acc[h]);
+    }
+    for (; c < n_here; ++c) {
+        if (srow[c] < 0) continue;   // masked above, weight 0
+        const float v = load_v_elem(srow[c]);
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
     }
