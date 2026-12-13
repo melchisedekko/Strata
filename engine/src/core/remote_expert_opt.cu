@@ -12,7 +12,8 @@
 namespace strata::core {
 namespace {
 constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int K = 10, MAXT = strata::kernels::kWindowMaxT, CAP = MAXT * K;   // (a window's rows)
+constexpr int K = (int) strata::core::kCompiledGeometry.n_expert_used;   // top-k of the compiled model (8 in Qwen4 q4_lite, 10 in Flash-Next); was a fixed 10
+constexpr int MAXT = strata::kernels::kWindowMaxT, CAP = MAXT * K;   // (a window's rows)
 struct ReduceMeta { int32_t row[CAP]; float weight[CAP]; };
 
 bool check(cudaError_t status, std::string& err) {
