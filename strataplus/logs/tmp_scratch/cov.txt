@@ -1,0 +1,4 @@
+  File "/workspace/strataplus-backup/strataplus/logs/tmp_scratch/check_sync_coverage.py", line 6
+    ws_paths = sorted(set(re.findall(r"(/workspace/[^\s'"\\]+)", script)))
+                                                          ^
+SyntaxError: unexpected character after line continuation character
