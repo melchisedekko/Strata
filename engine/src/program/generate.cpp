@@ -19749,6 +19749,11 @@ int main(int argc, char** argv) {
                 if (!geni) {
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
                 } else {
+                    // 'SVA1' records (audio, italian-duplex): int32 'SVA1', n, at, 0, n_embd, then the rows, for the cells
+                    // at .. at + n - 1.  Those cells keep plain consecutive positions and whatever token ids the
+                    // prompt gives them (the PLE hash reads the ids), which is how the audio adapter was trained.
+                    struct Aud { int64_t n, at; size_t off; };
+                    std::vector<Aud> auds;
                     struct Img { int64_t n, nx, ny; size_t off; };
                     std::vector<Img> imgs;
                     img_rows.clear();
@@ -19758,6 +19763,19 @@ int main(int argc, char** argv) {
                         int32_t hdr[5];
                         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
                         if (got == 0) break;
+                        const bool aud = got == 5 && hdr[0] == 0x31415653;   // 'SVA1'
+                        if (aud) {
+                            const int64_t end = auds.empty() ? 0 : auds.back().at + auds.back().n;
+                            if (hdr[1] < 1 || hdr[2] < end || (int64_t) hdr[2] + hdr[1] >= n || hdr[4] != (int32_t) g.n_embd) {
+                                ve = "bad audio record (in prompt order, inside the prompt and not at its end)";
+                                break;
+                            }
+                            const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
+                            img_rows.resize(off + cnt);
+                            if (std::fread(img_rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
+                            auds.push_back({hdr[1], hdr[2], off});
+                            continue;
+                        }
                         if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
                             (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
                             ve = "bad embeddings file (expected strata-vision records of width " +
@@ -19770,6 +19788,18 @@ int main(int argc, char** argv) {
                         imgs.push_back({hdr[1], hdr[2], hdr[3], off});
                     }
                     if (f) std::fclose(f);
+                    if (ve.empty() && !auds.empty() && !imgs.empty()) ve = "audio and image records in one request";
+                    for (size_t q = 0; ve.empty() && q < auds.size(); ++q) {
+                        const Aud& au = auds[q];
+                        const int64_t shape[2] = {au.n, -1};   // the conversation cache compares a record by its rows
+                        uint64_t h = fnv1a(shape, sizeof shape);
+                        h = fnv1a(img_rows.data() + au.off, (size_t) au.n * (size_t) g.n_embd * sizeof(float), h);
+                        req_imgs.push_back({au.at, h});
+                        for (int64_t j = 0; j < au.n; ++j) {
+                            if (ids[(size_t) (au.at + j)] == kImagePad) { ve = "an audio cell holds <|image_pad|>"; break; }
+                            row_ptr[(size_t) (au.at + j)] = img_rows.data() + au.off + (size_t) j * (size_t) g.n_embd;
+                        }
+                    }
                     int64_t p = 0, i = 0;
                     size_t k = 0;
                     while (ve.empty() && i < n) {
