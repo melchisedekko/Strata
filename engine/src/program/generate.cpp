@@ -19788,7 +19788,6 @@ int main(int argc, char** argv) {
                         imgs.push_back({hdr[1], hdr[2], hdr[3], off});
                     }
                     if (f) std::fclose(f);
-                    if (ve.empty() && !auds.empty() && !imgs.empty()) ve = "audio and image records in one request";
                     for (size_t q = 0; ve.empty() && q < auds.size(); ++q) {
                         const Aud& au = auds[q];
                         const int64_t shape[2] = {au.n, -1};   // the conversation cache compares a record by its rows
@@ -19828,6 +19827,9 @@ int main(int argc, char** argv) {
                         p += std::max(im.nx, im.ny);
                     }
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
+                    if (!auds.empty() && !imgs.empty())   // audio and pictures together: one list in prompt order, as the cache reads it
+                        std::stable_sort(req_imgs.begin(), req_imgs.end(),
+                                         [](const ImgKey& a, const ImgKey& b) { return a.start < b.start; });
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
