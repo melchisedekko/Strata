@@ -869,7 +869,7 @@ Verifier::~Verifier() {
     if (arena_) cudaFree(arena_);
     if (mk_counters_) cudaFree(mk_counters_);
     if (hcount_d_) cudaFree(hcount_d_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
+    void* hosts[] = {h_tok_, h_ovf_, h_ov_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
 #ifdef STRATA_WITH_LOOP
                      h_flagA_, h_plan_, h_flagB_, h_plan_err_, h_nf_, herr_h_, hdrop_h_, h_bal_, h_mk_stall_, h_cd_omega_};
 #else
@@ -1116,6 +1116,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
+              mapped(T * 4, (void**) &h_ovf_, (void**) &m_ovf_) &&
+              mapped(T * N * 4, (void**) &h_ov_, (void**) &m_ov_) &&
               mapped(T * strata::kernels::kStepCount * 4, (void**) &h_step_, (void**) &m_step_) &&
               mapped(T * (NH + NKV + IQ) * 4, (void**) &h_pos_, (void**) &m_pos_) &&
               mapped((2 + T) * 4 + 16, (void**) &h_commit_, (void**) &m_commit_) &&
@@ -1881,6 +1883,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
     } else if (const NativeEmbed* ne = native_embed()) {       // plan v0.3 P6: the GGUF-form table
         ne->gather_dev(tok_, T, emb_, cs);
+        embedding_override(m_ovf_, m_ov_, T, N, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     } else {
         const WeightRef* w = wt.find("token_embd.weight");
@@ -1895,6 +1898,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
         embedding_gather_dev(codes, scales, offsets, tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
                              row_codes, row_groups, emb_, cs);
+        embedding_override(m_ovf_, m_ov_, T, N, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     }
 
@@ -4181,6 +4185,9 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
+        const float* row = embd_rows_ != nullptr && pos0 + t < embd_rows_n_ ? embd_rows_[pos0 + t] : nullptr;
+        h_ovf_[t] = row != nullptr;
+        if (row != nullptr) std::memcpy(h_ov_ + (size_t) t * (size_t) g.n_embd, row, (size_t) g.n_embd * sizeof(float));
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
         const int32_t pos_t = (int32_t) (pos0 + t);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = pos_t;
@@ -6074,6 +6081,7 @@ bool Verifier::stage_batch(const int* rows, int S, int hbase, const int32_t* tok
     const QsaShapes s = shapes_of(g);
     for (int t = 0; t < S; ++t) {
         h_tok_[t] = tokens[t];
+        h_ovf_[t] = 0;
         qsa_step_fill(h_step_ + t * kStepCount, pos[t], s);
         for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos[t];
         int32_t* pk = h_pos_ + (size_t) max_t_ * g.n_head;

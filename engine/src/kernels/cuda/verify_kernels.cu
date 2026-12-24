@@ -635,6 +635,14 @@ __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, c
     out[(size_t) t * n + i] = __fadd_rn(product, of ? of[group] : 0.0f);
 }
 
+// Rows given by the caller (audio cells) in place of the token's own; `flags` and `rows` are mapped host memory, read only where a flag is set.
+__global__ void embedding_override_kernel(const int32_t* __restrict__ flags, const float* __restrict__ rows, int64_t n, float* __restrict__ out) {
+    const int t = blockIdx.y;
+    if (flags[t] == 0) return;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[(size_t) t * n + i] = rows[(size_t) t * n + i];
+}
+
 __global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
     const int t = blockIdx.y;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -2419,6 +2427,11 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
                                   (cudaStream_t) stream>>>(codes, scales, offsets, tokens, n, code_bits, code_bias,
                                                            group_elems, row_codes, row_groups, out);
     check("embedding_gather_dev");
+}
+
+void embedding_override(const int32_t* flags, const float* rows, int n_tok, int64_t n, float* out, void* stream) {
+    embedding_override_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tok), 256, 0, (cudaStream_t) stream>>>(flags, rows, n, out);
+    check("embedding_override");
 }
 
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {

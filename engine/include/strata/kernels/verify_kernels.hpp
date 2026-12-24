@@ -173,6 +173,8 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
                           int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,
                           uint64_t row_groups, float* out, void* stream);
+/// out[t] = rows[t] where flags[t] != 0 (both mapped host memory): cells whose embedding the caller gives (audio).
+void embedding_override(const int32_t* flags, const float* rows, int n_tok, int64_t n, float* out, void* stream);
 /// R[t][c][:] = x[t][:] for the hc streams.
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream);
 /// out[:n_embd] = the mean of the hc streams of ONE row R[hc][n_embd] (the DFlash2 drafter's target features; only the

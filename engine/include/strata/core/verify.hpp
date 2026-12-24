@@ -131,6 +131,8 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+    /// Embeddings the caller gives for prompt cells (nullptr = the token's own), as Prefill::embd_rows, by absolute position [0, n).
+    void set_embd_rows(const float* const* rows, int64_t n) { embd_rows_ = rows; embd_rows_n_ = rows ? n : 0; }
     /// --lookup-max-t: capture the T-token window graph now instead of on first use.  false with `no_vram` set: the
     /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
     /// keep the capture on first use (true, nothing done).
@@ -782,6 +784,10 @@ private:
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T
+    int32_t* h_ovf_ = nullptr;   int32_t* m_ovf_ = nullptr;     // T: 1 = the row below replaces the token's embedding
+    float* h_ov_ = nullptr;      float* m_ov_ = nullptr;        // T * n_embd
+    const float* const* embd_rows_ = nullptr;                   // set_embd_rows
+    int64_t embd_rows_n_ = 0;
     int32_t* h_step_ = nullptr;  int32_t* m_step_ = nullptr;    // T * kStepCount
     int32_t* h_pos_ = nullptr;   int32_t* m_pos_ = nullptr;     // T * n_head
     int32_t* h_commit_ = nullptr; int32_t* m_commit_ = nullptr; // [n_keep, n_keep-1, pos_0 .. pos_{T-1}]

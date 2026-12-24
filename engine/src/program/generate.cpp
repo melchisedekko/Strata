@@ -12154,7 +12154,7 @@ int main(int argc, char** argv) {
                         if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
             }
             if (gave > 0 &&
-                cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                res_put(d_res) != cudaSuccess) {   // waits for its own copy, as every other upload of the table
                 std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
                 return false;
             }
@@ -19720,8 +19720,10 @@ int main(int argc, char** argv) {
                 S_look = req_df2 ? S : std::min(S, S_mtp_narrow);
                 if (use_mtp) mtp.set_max_drafts(S_mtp - 1);
             }
-            if (req_prefill_only && (geni || o.batch > 0 || n < 2)) {
-                std::printf("ERR prefill=1 needs a text prompt of at least 2 tokens and no --batch\n");
+            // With GENI too: speech is read block by block while it is still being said.  The last token is not read, so
+            // the caller ends such a prompt with any token after the last record, and the real prompt goes on from there.
+            if (req_prefill_only && (o.batch > 0 || n < 2)) {
+                std::printf("ERR prefill=1 needs a prompt of at least 2 tokens and no --batch\n");
                 continue;
             }
             req_imgs.clear();
@@ -19861,6 +19863,7 @@ int main(int argc, char** argv) {
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
+            ver.set_embd_rows(geni && stages.empty() ? row_ptr.data() : nullptr, n);
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
@@ -21060,11 +21063,13 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: after non-finite logits in a prompt window (#3465): this request reads its "
                                      "whole prompt through the batched path, none of it through the verify windows\n");
             }
+            // audio rows (SVA1) go through the windows too (Verifier::set_embd_rows); STRATA_AUDIO_WINDOWS=0 sends them back to the batched path
+            static const bool audio_windows = [] { const char* v = std::getenv("STRATA_AUDIO_WINDOWS"); return v == nullptr || v[0] != '0'; }();
             auto windows_ok = [&](int64_t a, int64_t b) -> bool {
                 if (no_short || b - a > req_short_read) return false;
                 if (sp.embd_rows != nullptr)
                     for (int64_t i = a; i < b; ++i)
-                        if (sp.embd_rows[i] != nullptr) return false;
+                        if (sp.embd_rows[i] != nullptr && (ids[(size_t) i] == kImagePad || !stages.empty() || o.batch > 0 || !audio_windows)) return false;
                 return true;
             };
             // --pipeline-windows, testing: STRATA_PIPELINE_SWITCH=<file> is read at every request, "pw=<0|1|2>
