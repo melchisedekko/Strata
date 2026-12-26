@@ -12235,8 +12235,11 @@ int main(int argc, char** argv) {
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
+                if (cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
+                                    nullptr) != cudaSuccess) {
+                    std::fprintf(stderr, "strata: refilling a slot failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                    return false;
+                }
                 filled.emplace_back(i, (int32_t) s);
                 ++pi;
                 break;

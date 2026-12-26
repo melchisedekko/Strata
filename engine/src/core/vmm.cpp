@@ -281,8 +281,28 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     return ok;
 }
 
+// On HIP a chunk mapped where another one was is not in use at once: hipMemMap and hipMemSetAccess return, and a copy started
+// right after can still land in memory other than the new chunk (gfx1030, ROCm 7.1, Linux 7.0: 12-24 of 28-56 refilled experts
+// wrong after a K/V trim, then NaN; none after a pause, so the change is on its way, not lost).  Allocating and freeing
+// ordinary device memory goes through the driver's own mapping, which waits and renews the card's translations.  Done once
+// after chunks were unmapped and new ones are in place, never at the start.  STRATA_VMM_TLB_FLUSH=0 turns it off (the A/B).
+bool g_unmapped = false;   // a chunk was unmapped since the last renewal
+bool renew_translations() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_VMM_TLB_FLUSH"); return v == nullptr || v[0] != '0'; }();
+    if (!g_unmapped || !on) return true;
+    void* p = nullptr;
+    if (hipMalloc(&p, (size_t) 4 << 20) == hipSuccess) (void) hipFree(p);
+    else {   // no 4 MiB left on the card: page-locked RAM is mapped to it the same way
+        (void) hipGetLastError();
+        if (const hipError_t e = hipHostMalloc(&p, (size_t) 4 << 20, 0); e != hipSuccess) { fail("renewing the translations", e); return false; }
+        (void) hipHostFree(p);
+    }
+    g_unmapped = false;
+    return true;
+}
+
 bool VmmRange::commit_run(int64_t lo, int64_t hi) {
-    if (set_access(lo, hi)) return true;
+    if (set_access(lo, hi)) return renew_translations();
     for (int64_t c = lo; c < hi; ++c) vmm_chunk_free(unmap(c));
     return false;
 }
@@ -293,6 +313,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
     const VmmChunk h = h_[(size_t) i];
     if (hipMemUnmap((void*) (uintptr_t) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != hipSuccess) { (void) hipGetLastError(); return 0; }
     h_[(size_t) i] = 0;
+    g_unmapped = true;
     return h;
 }
 }  // namespace strata::core
