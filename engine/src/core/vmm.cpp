@@ -281,11 +281,11 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     return ok;
 }
 
-// On HIP a chunk mapped where another one was is not in use at once: hipMemMap and hipMemSetAccess return, and a copy started
-// right after can still land in memory other than the new chunk (gfx1030, ROCm 7.1, Linux 7.0: 12-24 of 28-56 refilled experts
-// wrong after a K/V trim, then NaN; none after a pause, so the change is on its way, not lost).  Allocating and freeing
-// ordinary device memory goes through the driver's own mapping, which waits and renews the card's translations.  Done once
-// after chunks were unmapped and new ones are in place, never at the start.  STRATA_VMM_TLB_FLUSH=0 turns it off (the A/B).
+// On HIP a chunk mapped where another one was can still be reached through the old translation: with the whole VRAM visible to
+// the CPU (large BAR) Linux's amdgpu writes the page tables itself and skips the TLB flush for hipMemUnmap / hipMemMap (ROCm
+// rocm-systems #11693; corrected in Linux 7.3.8).  Seen on gfx1030, Linux 7.0: 12-24 of 28-56 refilled experts wrong after a K/V
+// trim, then NaN.  Allocating and freeing ordinary device memory goes through the KFD, which does flush.  Done once after
+// chunks were unmapped and new ones are in place, never at the start.  STRATA_VMM_TLB_FLUSH=0 turns it off (the A/B).
 bool g_unmapped = false;   // a chunk was unmapped since the last renewal
 bool renew_translations() {
     static const bool on = [] { const char* v = std::getenv("STRATA_VMM_TLB_FLUSH"); return v == nullptr || v[0] != '0'; }();
