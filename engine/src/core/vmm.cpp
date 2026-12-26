@@ -284,19 +284,16 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
 // On HIP a chunk mapped where another one was can still be reached through the old translation: with the whole VRAM visible to
 // the CPU (large BAR) Linux's amdgpu writes the page tables itself and skips the TLB flush for hipMemUnmap / hipMemMap (ROCm
 // rocm-systems #11693; corrected in Linux 7.3.8).  Seen on gfx1030, Linux 7.0: 12-24 of 28-56 refilled experts wrong after a K/V
-// trim, then NaN.  Allocating and freeing ordinary device memory goes through the KFD, which does flush.  Done once after
+// trim, then NaN.  Mapping and unmapping page-locked RAM goes through the KFD, which does flush (device memory
+// would too, but hipMalloc + hipFree of 4 MiB kept 4 MiB of the card each time: +12 MiB a grow-and-trim cycle).  Done once after
 // chunks were unmapped and new ones are in place, never at the start.  STRATA_VMM_TLB_FLUSH=0 turns it off (the A/B).
 bool g_unmapped = false;   // a chunk was unmapped since the last renewal
 bool renew_translations() {
     static const bool on = [] { const char* v = std::getenv("STRATA_VMM_TLB_FLUSH"); return v == nullptr || v[0] != '0'; }();
     if (!g_unmapped || !on) return true;
     void* p = nullptr;
-    if (hipMalloc(&p, (size_t) 4 << 20) == hipSuccess) (void) hipFree(p);
-    else {   // no 4 MiB left on the card: page-locked RAM is mapped to it the same way
-        (void) hipGetLastError();
-        if (const hipError_t e = hipHostMalloc(&p, (size_t) 4 << 20, 0); e != hipSuccess) { fail("renewing the translations", e); return false; }
-        (void) hipHostFree(p);
-    }
+    if (const hipError_t e = hipHostMalloc(&p, (size_t) 4 << 20, 0); e != hipSuccess) { fail("renewing the translations", e); return false; }
+    (void) hipHostFree(p);
     g_unmapped = false;
     return true;
 }
