@@ -16,6 +16,7 @@ namespace {
 constexpr int THREADS = 256;
 constexpr int kMaxRank = 16;
 constexpr int kMaxOpen = 8;
+constexpr int kPending = 16;          // rows of a window (kVerifyMaxT is 12)
 
 struct State {                      // on the device; written by the host only between requests
     unsigned long long best;        // the ordered bits of the highest score << 32 | its fact; 0 = nothing scored
@@ -23,6 +24,7 @@ struct State {                      // on the device; written by the host only b
     int most;                       // how many may be open
     int along;                      // 1 = the keys go on reading along the reply; 0 = the prompt alone decides
     int replying;                   // 1 = the keys have read a token of the reply
+    int pending[kPending];          // the last window's reply rows: their positions, -1 = none
     int told;                       // 1 = `open` was given with the request (tests): the keys only report
     unsigned long long rows;        // layer `first` rows a part was applied to
     int prompt;                     // the prompt's length
@@ -33,6 +35,7 @@ MiniloraInfo g_info;
 State* g_state = nullptr;
 float* g_w = nullptr;               // [facts, n_embd]
 float* g_b = nullptr;               // [facts]
+unsigned int* g_pend = nullptr;     // [kPending, facts]: the last window's reply scores, not counted until its tokens are kept
 unsigned int* g_top = nullptr;      // [facts]: the ordered bits of each fact's highest score so far
 int* g_has = nullptr;               // [facts]: 1 = the fact has parts
 uint16_t *g_A = nullptr, *g_B = nullptr;   // fp16: [facts, layers, rank, n_in], [facts, layers, rank, n_embd]
@@ -62,12 +65,13 @@ __host__ __device__ __forceinline__ float unordered_(unsigned int u) {
 }
 
 // one block per (token, fact)
-__global__ void gate_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, State* st, unsigned int* top, int n,
+__global__ void gate_kernel(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, State* st, unsigned int* top,
+                            unsigned int* pend, int facts, int n,
                             const int32_t* __restrict__ pos, int stride, long long p0) {
     const int t = blockIdx.x, f = blockIdx.y;
     const long long p = pos != nullptr ? (long long) pos[(int64_t) t * stride] : p0 + t;
     if (!st->on || (p >= st->prompt && !st->along)) return;
-    if (p >= st->prompt && threadIdx.x == 0) st->replying = 1;
+    if (p >= st->prompt && t >= kPending) return;
     __shared__ float sd[THREADS], sn[THREADS];
     const float *xr = x + (int64_t) t * n, *wr = w + (int64_t) f * n;
     float d = 0.0f, q = 0.0f;
@@ -82,8 +86,31 @@ __global__ void gate_kernel(const float* __restrict__ x, const float* __restrict
     if (threadIdx.x == 0) {
         for (int i = 1; i < THREADS; ++i) { d += sd[i]; q += sn[i]; }
         const float s = d / fmaxf(sqrtf(q), 1e-12f) + b[f];
+        if (p >= st->prompt) {   // maybe a draft that will be thrown away: counted by commit_kernel
+            pend[(int64_t) t * facts + f] = ordered_(s);
+            if (f == 0) st->pending[t] = (int) p;
+            return;
+        }
         atomicMax(&st->best, ((unsigned long long) ordered_(s) << 32) | (unsigned int) f);
         atomicMax(&top[f], ordered_(s));
+    }
+}
+
+// one thread, before the scores: a window starts where the kept tokens end, so the last window's rows before it are the model's text, the others were drafts
+__global__ void commit_kernel(State* st, unsigned int* top, const unsigned int* pend, int facts, const int32_t* pos, long long p0) {
+    if (!st->on || !st->along) return;
+    const long long start = pos != nullptr ? (long long) pos[0] : p0;
+    for (int t = 0; t < kPending; ++t) {
+        if (st->pending[t] >= 0 && st->pending[t] < start) {
+            st->replying = 1;
+            for (int f = 0; f < facts; ++f) {
+                const unsigned int v = pend[(int64_t) t * facts + f];
+                if (v > top[f]) top[f] = v;
+                const unsigned long long b = ((unsigned long long) v << 32) | (unsigned int) f;
+                if (b > st->best) st->best = b;
+            }
+        }
+        st->pending[t] = -1;
     }
 }
 
@@ -185,7 +212,8 @@ bool minilora_load(const std::string& path, int64_t n_embd, int64_t n_layers, st
     if (g_ids.size() != F) { err = "minilora: the ids do not match the facts"; return false; }
     if (!upload(f.get(), g_w, F * N) || !upload(f.get(), g_b, F) || !upload(f.get(), g_has, F) || !upload(f.get(), g_A, cells * (size_t) h[6]) ||
         !upload(f.get(), g_B, cells * N) || cudaMalloc(&g_state, sizeof(State)) != cudaSuccess ||
-        cudaMalloc(&g_top, F * sizeof(unsigned int)) != cudaSuccess) {
+        cudaMalloc(&g_top, F * sizeof(unsigned int)) != cudaSuccess ||
+        cudaMalloc(&g_pend, F * kPending * sizeof(unsigned int)) != cudaSuccess) {
         err = "minilora: a short file, or no room on the device";
         return false;
     }
@@ -202,6 +230,7 @@ void minilora_begin(int64_t n_prompt, bool on) {
     State s{};
     s.prompt = (int) n_prompt; s.on = on ? 1 : 0; s.most = 1;
     for (int& o : s.open) o = -1;
+    for (int& o : s.pending) o = -1;
     // tests: STRATA_MINILORA_SWITCH=<file>, read at every request: "most=<1-8> along=<0|1> told=<id,id>" (told=- : all shut)
     static const char* const path = std::getenv("STRATA_MINILORA_SWITCH");
     if (on && path != nullptr) {
@@ -232,6 +261,22 @@ std::string minilora_report(float& score, long long& rows) {
     if (!g_info.loaded || cudaDeviceSynchronize() != cudaSuccess || cudaMemcpy(&s, g_state, sizeof s, cudaMemcpyDeviceToHost) != cudaSuccess || s.best == 0) return "";
     score = unordered_((unsigned int) (s.best >> 32));
     rows = (long long) s.rows;
+    static const bool top = std::getenv("STRATA_MINILORA_TOP") != nullptr;   // tests: the eight highest facts and their scores, opened or not
+    if (top) {
+        std::vector<unsigned int> h((size_t) g_info.n_facts);
+        if (cudaMemcpy(h.data(), g_top, h.size() * sizeof(unsigned int), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::vector<int> o(h.size());
+            for (size_t i = 0; i < o.size(); ++i) o[i] = (int) i;
+            std::sort(o.begin(), o.end(), [&](int a, int b) { return h[(size_t) a] > h[(size_t) b]; });
+            std::string line;
+            char one[96];
+            for (size_t i = 0; i < std::min<size_t>(8, o.size()); ++i) {
+                std::snprintf(one, sizeof one, " %.40s:%.3f", g_ids[(size_t) o[i]].c_str(), unordered_(h[(size_t) o[i]]));
+                line += one;
+            }
+            std::fprintf(stderr, "strata: minilora top:%s\n", line.c_str());
+        }
+    }
     std::string out;
     for (int slot = 0; slot < s.most; ++slot)
         if (s.open[slot] >= 0) out += (out.empty() ? "" : ",") + g_ids[(size_t) s.open[slot]];
@@ -239,7 +284,8 @@ std::string minilora_report(float& score, long long& rows) {
 }
 
 void minilora_gate(const float* x, int64_t T, const int32_t* pos, int pos_stride, int64_t p0, void* stream) {
-    gate_kernel<<<dim3((unsigned) T, (unsigned) g_info.n_facts), THREADS, 0, (cudaStream_t) stream>>>(x, g_w, g_b, g_state, g_top, (int) g_info.n_embd, pos,
+    commit_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(g_state, g_top, g_pend, g_info.n_facts, pos, (long long) p0);
+    gate_kernel<<<dim3((unsigned) T, (unsigned) g_info.n_facts), THREADS, 0, (cudaStream_t) stream>>>(x, g_w, g_b, g_state, g_top, g_pend, g_info.n_facts, (int) g_info.n_embd, pos,
                                                                                                       pos_stride, (long long) p0);
     choose_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(g_state, g_top, g_cut, g_info.n_facts);
     check("minilora_gate");

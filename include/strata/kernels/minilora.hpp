@@ -5,7 +5,7 @@
 // s_f = w_f . x / |x| + b_f, and the highest score of the prompt is kept with its fact.  From the prompt's LAST token on, when that
 // score is over `cut`, the block's output y gets y += B (A k), k being the last matrix's own input.  All of it - keys, choice and
 // parts - runs in the model's own graph on the device: nothing on the host looks at the text or decides.
-// STRATA_MINILORA_SWITCH (tests) opens several, lets the keys go on along the reply (with --spec 1: a rejected draft would be read too),
+// STRATA_MINILORA_SWITCH (tests) opens several, lets the keys go on along the reply (only over kept tokens, a window later),
 // or names the facts to open.
 // STRATA_MINILORA=<file> loads it; without it nothing changes.  A single GPU, one conversation at a time.
 #pragma once
