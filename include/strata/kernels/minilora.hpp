@@ -1,10 +1,12 @@
-// include/strata/kernels/minilora.hpp - "Dynamic minilora": many small low-rank parts of one model, at most one of them open.
+// include/strata/kernels/minilora.hpp - "Dynamic minilora": many small low-rank parts of one model, one of them open (tests: up to eight).
 //
 // Each fact f has a key (w_f, b_f) and, in layers [first, first + n_layers), a pair (A, B) on the attention half's last matrix
 // (GDN ssm_out, QSA attn_output).  While the prompt is read, every token's input x of layer `gate_layer`'s FFN is scored,
 // s_f = w_f . x / |x| + b_f, and the highest score of the prompt is kept with its fact.  From the prompt's LAST token on, when that
 // score is over `cut`, the block's output y gets y += B (A k), k being the last matrix's own input.  All of it - keys, choice and
 // parts - runs in the model's own graph on the device: nothing on the host looks at the text or decides.
+// STRATA_MINILORA_SWITCH (tests) opens several, lets the keys go on along the reply (with --spec 1: a rejected draft would be read too),
+// or names the facts to open.
 // STRATA_MINILORA=<file> loads it; without it nothing changes.  A single GPU, one conversation at a time.
 #pragma once
 
@@ -28,7 +30,7 @@ bool minilora_load(const std::string& path, int64_t n_embd, int64_t n_layers, st
 
 /// Before a request's first token: its prompt length, and whether the parts may open at all.  Synchronizes the device.
 void minilora_begin(int64_t n_prompt, bool on);
-/// After a request: the open fact's id ("" = shut), the best score, the rows the parts were applied to.  Synchronizes the device.
+/// After a request: the open facts' ids, joined by commas ("" = shut), the best score, the rows the parts were applied to.  Synchronizes the device.
 std::string minilora_report(float& score, long long& rows);
 
 /// Layer gate_layer's FFN inputs of T tokens (row stride n_embd).  pos: device int32 positions with stride pos_stride, or null = p0 + t.
