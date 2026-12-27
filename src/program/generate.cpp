@@ -92,6 +92,7 @@
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/batch_groups.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/minilora.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
@@ -3987,6 +3988,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: control vector: %s\n", ce.c_str());
             return 2;
         }
+    }
+    if (const char* parts = std::getenv("STRATA_MINILORA"); parts != nullptr && *parts) {   // before the graphs are captured, like the vector
+        std::string me;
+        if (!strata::kernels::minilora_load(parts, g.n_embd, g.n_layers, me)) {
+            std::fprintf(stderr, "strata generate: %s\n", me.c_str());
+            return 2;
+        }
+        o.prompt_cache = 0;   // every prompt is read whole: the keys must see all of it, and a kept state may hold another fact's part
     }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         std::fprintf(stderr, "strata generate: --max-context %lld cannot hold %zu prompt + %lld new tokens\n",
@@ -13090,6 +13099,7 @@ int main(int argc, char** argv) {
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};
             if (use_mtp) mtp.set_prompt_len(n);
+            strata::kernels::minilora_begin(n, true);
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
             pp_total = n;
@@ -15455,6 +15465,13 @@ int main(int argc, char** argv) {
             //      chunk=<tokens> experts_streamed=<blobs>   (key=value, last: the first chunk of the request's longest
             //      batched segment, 0 when it read none; the expert blobs its prompt read copied host -> device on
             //      every stage - not the CPU share's, the stage helper's or a --peer-device peer's)
+            if (strata::kernels::minilora().loaded) {   // one line a request: what opened, and that the parts really acted
+                float ml_score = 0.0f;
+                long long ml_rows = 0;
+                const std::string ml = strata::kernels::minilora_report(ml_score, ml_rows);
+                std::fprintf(stderr, "strata: minilora: open=%s score=%.4f rows=%lld prompt=%lld reused=%lld\n", ml.empty() ? "-" : ml.c_str(),
+                             ml_score, ml_rows, (long long) n, (long long) read_from);
+            }
             char chain_txt[128] = "";
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
