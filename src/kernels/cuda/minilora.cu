@@ -17,6 +17,8 @@ constexpr int THREADS = 256;
 constexpr int kMaxRank = 16;
 constexpr int kMaxOpen = 8;
 constexpr int kPending = 16;          // rows of a window (kVerifyMaxT is 12)
+constexpr int kWideRows = 64;         // rows widened together (wide keys)
+constexpr int kMaxEmbd = 4096;        // a row of R in shared memory
 
 struct State {                      // on the device; written by the host only between requests
     unsigned long long best;        // the ordered bits of the highest score << 32 | its fact; 0 = nothing scored
@@ -34,12 +36,14 @@ struct State {                      // on the device; written by the host only b
 
 MiniloraInfo g_info;
 State* g_state = nullptr;
-float* g_w = nullptr;               // [facts, n_embd]
+float* g_w = nullptr;               // [facts, n_embd + wide]
 float* g_b = nullptr;               // [facts]
 unsigned int* g_pend = nullptr;     // [kPending, facts]: the last window's reply scores, not counted until its tokens are kept
 unsigned int* g_top = nullptr;      // [facts]: the ordered bits of each fact's highest score so far
 int* g_has = nullptr;               // [facts]: 1 = the fact has parts
 uint16_t *g_A = nullptr, *g_B = nullptr;   // fp16: [facts, layers, rank, n_in], [facts, layers, rank, n_embd]
+uint16_t* g_R = nullptr;            // fp16 [wide, n_embd], wide keys only: the same for every fact
+float* g_v = nullptr;               // [kWideRows, n_embd + wide]
 float g_cut = 0.0f;
 std::vector<std::string> g_ids;
 
@@ -63,6 +67,24 @@ __host__ __device__ __forceinline__ float unordered_(unsigned int u) {
     union { float f; unsigned int u; } c;
     c.u = (u & 0x80000000u) ? (u & 0x7fffffffu) : ~u;
     return c.f;
+}
+
+// wide keys: v = [x, relu(R x)] for up to kWideRows tokens.  One block per row of R, one thread per token, so R is read once for all of them.
+__global__ void widen_kernel(const float* __restrict__ x, const uint16_t* __restrict__ R, float* __restrict__ v, const State* st, int T, int n, int wide,
+                             const int32_t* __restrict__ pos, int stride, long long p0) {
+    __shared__ float row[kMaxEmbd];
+    const int j = blockIdx.x, t = threadIdx.x;
+    const long long first = pos != nullptr ? (long long) pos[0] : p0;
+    if (!st->on || (first >= st->prompt && !st->along)) return;   // nothing in these rows is scored
+    for (int i = t; i < n; i += kWideRows) row[i] = half_(R[(int64_t) j * n + i]);
+    __syncthreads();
+    if (t >= T) return;
+    const float* xr = x + (int64_t) t * n;
+    float* vr = v + (int64_t) t * (n + wide);
+    float d = 0.0f;
+    for (int i = 0; i < n; ++i) d = fmaf(xr[i], row[i], d);
+    vr[n + j] = fmaxf(d, 0.0f);
+    for (int i = j; i < n; i += wide) vr[i] = xr[i];
 }
 
 // one block per (token, fact)
@@ -198,10 +220,12 @@ bool minilora_load(const std::string& path, int64_t n_embd, int64_t n_layers, st
     std::unique_ptr<std::FILE, Close> f(std::fopen(path.c_str(), "rb"));
     char magic[8] = {};
     int32_t h[8] = {};   // gate layer, first layer, layers, rank, facts, n_embd, n_in, bytes of the ids
-    if (!f || std::fread(magic, 1, 8, f.get()) != 8 || std::memcmp(magic, "MINILOR1", 8) != 0 || std::fread(h, 4, 8, f.get()) != 8 ||
+    if (!f || std::fread(magic, 1, 8, f.get()) != 8 || (std::memcmp(magic, "MINILOR1", 8) != 0 && std::memcmp(magic, "MINILOR2", 8) != 0) || std::fread(h, 4, 8, f.get()) != 8 ||
         std::fread(&g_cut, 4, 1, f.get()) != 1) { err = "minilora: " + path + " is not a parts file"; return false; }
     if (h[5] != n_embd || h[4] < 1 || h[4] > 1000000 || h[3] < 1 || h[3] > kMaxRank || h[2] < 1 || h[1] <= h[0] || h[0] < 0 ||
         h[1] + h[2] > n_layers || h[6] < 1 || h[6] > 65536 || h[7] < 0 || h[7] > (1 << 28)) { err = "minilora: " + path + " does not fit this model"; return false; }
+    int32_t wide = 0;   // MINILOR2: the key also reads relu(R x), R of this many rows at the end of the file
+    if (magic[7] == '2' && (std::fread(&wide, 4, 1, f.get()) != 1 || wide < 1 || wide > (1 << 20) || n_embd > kMaxEmbd)) { err = "minilora: " + path + " does not fit this model"; return false; }
     std::string ids((size_t) h[7], '\0');
     if (std::fread(ids.data(), 1, ids.size(), f.get()) != ids.size()) { err = "minilora: short file"; return false; }
     g_ids.clear();
@@ -210,20 +234,21 @@ bool minilora_load(const std::string& path, int64_t n_embd, int64_t n_layers, st
         if (b == std::string::npos) b = ids.size();
         g_ids.push_back(ids.substr(a, b - a));
     }
-    const size_t F = (size_t) h[4], N = (size_t) h[5], cells = F * (size_t) h[2] * (size_t) h[3];
+    const size_t F = (size_t) h[4], N = (size_t) h[5], V = N + (size_t) wide, cells = F * (size_t) h[2] * (size_t) h[3];
     if (g_ids.size() != F) { err = "minilora: the ids do not match the facts"; return false; }
-    if (!upload(f.get(), g_w, F * N) || !upload(f.get(), g_b, F) || !upload(f.get(), g_has, F) || !upload(f.get(), g_A, cells * (size_t) h[6]) ||
-        !upload(f.get(), g_B, cells * N) || cudaMalloc(&g_state, sizeof(State)) != cudaSuccess ||
+    if (!upload(f.get(), g_w, F * V) || !upload(f.get(), g_b, F) || !upload(f.get(), g_has, F) || !upload(f.get(), g_A, cells * (size_t) h[6]) ||
+        !upload(f.get(), g_B, cells * N) ||
+        (wide > 0 && (!upload(f.get(), g_R, (size_t) wide * N) || cudaMalloc(&g_v, kWideRows * V * sizeof(float)) != cudaSuccess)) || cudaMalloc(&g_state, sizeof(State)) != cudaSuccess ||
         cudaMalloc(&g_top, F * sizeof(unsigned int)) != cudaSuccess ||
         cudaMalloc(&g_pend, F * kPending * sizeof(unsigned int)) != cudaSuccess) {
         err = "minilora: a short file, or no room on the device";
         return false;
     }
     g_info.gate_layer = h[0]; g_info.first = h[1]; g_info.n_layers = h[2]; g_info.rank = h[3]; g_info.n_facts = h[4];
-    g_info.n_embd = h[5]; g_info.n_in = h[6]; g_info.loaded = true;
+    g_info.n_embd = h[5]; g_info.n_in = h[6]; g_info.wide = wide; g_info.loaded = true;
     minilora_begin(0, false);
-    std::fprintf(stderr, "strata: minilora: %d facts, rank %d, layers %d-%d, key at layer %d, cut %.4f, %.0f MiB on the device\n", h[4], h[3],
-                 h[1], h[1] + h[2] - 1, h[0], g_cut, (double) (cells * ((size_t) h[6] + N) * 2 + F * N * 4) / 1048576.0);
+    std::fprintf(stderr, "strata: minilora: %d facts, rank %d, layers %d-%d, key at layer %d (%d numbers), cut %.4f, %.0f MiB on the device\n", h[4], h[3],
+                 h[1], h[1] + h[2] - 1, h[0], (int) V, g_cut, (double) (cells * ((size_t) h[6] + N) * 2 + F * V * 4 + (size_t) wide * N * 2) / 1048576.0);
     return true;
 }
 
@@ -288,8 +313,18 @@ std::string minilora_report(float& score, long long& rows) {
 
 void minilora_gate(const float* x, int64_t T, const int32_t* pos, int pos_stride, int64_t p0, void* stream) {
     commit_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(g_state, g_top, g_pend, g_info.n_facts, pos, (long long) p0);
-    gate_kernel<<<dim3((unsigned) T, (unsigned) g_info.n_facts), THREADS, 0, (cudaStream_t) stream>>>(x, g_w, g_b, g_state, g_top, g_pend, g_info.n_facts, (int) g_info.n_embd, pos,
-                                                                                                      pos_stride, (long long) p0);
+    const int n = (int) g_info.n_embd, wide = g_info.wide;
+    for (int64_t a = 0; a < T; a += wide > 0 ? kWideRows : T) {
+        const int64_t rows = wide > 0 ? std::min<int64_t>(kWideRows, T - a) : T;
+        const float* v = x + a * n;
+        const int32_t* q = pos != nullptr ? pos + a * pos_stride : nullptr;
+        if (wide > 0) {
+            widen_kernel<<<(unsigned) wide, kWideRows, 0, (cudaStream_t) stream>>>(v, g_R, g_v, g_state, (int) rows, n, wide, q, pos_stride, (long long) (p0 + a));
+            v = g_v;
+        }
+        gate_kernel<<<dim3((unsigned) rows, (unsigned) g_info.n_facts), THREADS, 0, (cudaStream_t) stream>>>(v, g_w, g_b, g_state, g_top, g_pend, g_info.n_facts,
+                                                                                                             n + wide, q, pos_stride, (long long) (p0 + a));
+    }
     choose_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(g_state, g_top, g_cut, g_info.n_facts);
     check("minilora_gate");
 }

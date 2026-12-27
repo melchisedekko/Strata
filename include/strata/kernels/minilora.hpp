@@ -5,6 +5,7 @@
 // s_f = w_f . x / |x| + b_f, and the highest score of the prompt is kept with its fact.  From the prompt's LAST token on, when that
 // score is over `cut`, the block's output y gets y += B (A k), k being the last matrix's own input.  All of it - keys, choice and
 // parts - runs in the model's own graph on the device: nothing on the host looks at the text or decides.
+// Wide keys (file MINILOR2): x is replaced by [x, relu(R x)], R fixed and the same for every fact; the rest is unchanged.
 // STRATA_MINILORA_SWITCH (tests) opens several, lets the keys go on along the reply (only over kept tokens, a window later),
 // or names the facts to open.
 // STRATA_MINILORA=<file> loads it; without it nothing changes.  A single GPU, one conversation at a time.
@@ -17,7 +18,7 @@
 namespace strata::kernels {
 
 struct MiniloraInfo {
-    int gate_layer = -1, first = 0, n_layers = 0, rank = 0, n_facts = 0;
+    int gate_layer = -1, first = 0, n_layers = 0, rank = 0, n_facts = 0, wide = 0;
     int64_t n_embd = 0, n_in = 0;
     bool loaded = false;
     bool gates(int64_t l) const { return loaded && l == gate_layer; }
