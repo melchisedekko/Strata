@@ -22,6 +22,7 @@ struct State {                      // on the device; written by the host only b
     unsigned long long best;        // the ordered bits of the highest score << 32 | its fact; 0 = nothing scored
     int open[kMaxOpen];             // the facts whose parts act, -1 = none; filled in the order they opened
     int most;                       // how many may be open
+    float next;                     // the cut for a further fact once one is over the main cut, while the prompt is read; 0 = the main cut
     int along;                      // 1 = the keys go on reading along the reply; 0 = the prompt alone decides
     int replying;                   // 1 = the keys have read a token of the reply
     int pending[kPending];          // the last window's reply rows: their positions, -1 = none
@@ -119,9 +120,10 @@ __global__ void choose_kernel(State* st, const unsigned int* top, float cut, int
     if (!st->on || st->told) return;
     if (!st->replying)   // the prompt decides as a whole: a stronger fact further on takes the place
         for (int slot = 0; slot < st->most; ++slot) st->open[slot] = -1;
-    const unsigned int c = ordered_(cut);
+    const unsigned int first = ordered_(cut), further = st->next > 0.0f && !st->replying ? ordered_(st->next) : first;
     for (int slot = 0; slot < st->most; ++slot) {
         if (st->open[slot] >= 0) continue;
+        const unsigned int c = slot == 0 ? first : further;
         int who = -1;
         for (int f = 0; f < facts; ++f) {
             if (top[f] <= c || (who >= 0 && top[f] <= top[who])) continue;
@@ -231,13 +233,14 @@ void minilora_begin(int64_t n_prompt, bool on) {
     s.prompt = (int) n_prompt; s.on = on ? 1 : 0; s.most = 1;
     for (int& o : s.open) o = -1;
     for (int& o : s.pending) o = -1;
-    // tests: STRATA_MINILORA_SWITCH=<file>, read at every request: "most=<1-8> along=<0|1> told=<id,id>" (told=- : all shut)
+    // tests: STRATA_MINILORA_SWITCH=<file>, read at every request: "most=<1-8> next=<cut of the further facts> along=<0|1> told=<id,id>" (told=- : all shut)
     static const char* const path = std::getenv("STRATA_MINILORA_SWITCH");
     if (on && path != nullptr) {
         if (std::unique_ptr<std::FILE, Close> f{std::fopen(path, "r")}; f) {
             char buf[1024] = {};
             buf[std::fread(buf, 1, sizeof buf - 1, f.get())] = 0;
             if (const char* q = std::strstr(buf, "most=")) s.most = std::max(1, std::min(kMaxOpen, std::atoi(q + 5)));
+            if (const char* q = std::strstr(buf, "next=")) s.next = std::strtof(q + 5, nullptr);
             if (const char* q = std::strstr(buf, "along=")) s.along = std::atoi(q + 6) != 0;
             if (const char* q = std::strstr(buf, "told=")) {
                 s.told = 1;
