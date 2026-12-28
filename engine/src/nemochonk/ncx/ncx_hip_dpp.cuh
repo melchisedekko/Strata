@@ -6,7 +6,7 @@
 // Include after the hip_compat headers. NCX_HIP_DPP=0 at compile time leaves __shfl_xor_sync alone.
 #pragma once
 #ifndef NCX_HIP_DPP
-#define NCX_HIP_DPP 1
+#define NCX_HIP_DPP 0
 #endif
 #if NCX_HIP_DPP && defined(STRATA_USE_HIP) && defined(__HIP_DEVICE_COMPILE__) && ( \
     defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
