@@ -2,6 +2,9 @@
 #include "strata/kernels/minilora.hpp"
 
 #include <cuda_runtime.h>
+#ifdef STRATA_USE_HIP
+#include <hipblas/hipblas.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -18,6 +21,7 @@ constexpr int kMaxRank = 16;
 constexpr int kMaxOpen = 8;
 constexpr int kPending = 16;          // rows of a window (kVerifyMaxT is 12)
 constexpr int kWideRows = 64;         // rows widened together (wide keys)
+constexpr int kPromptRows = 256;      // the same while a prompt is read in chunks: matrix products (HIP)
 constexpr int kMaxEmbd = 4096;        // a row of R in shared memory
 
 struct State {                      // on the device; written by the host only between requests
@@ -42,8 +46,9 @@ unsigned int* g_pend = nullptr;     // [kPending, facts]: the last window's repl
 unsigned int* g_top = nullptr;      // [facts]: the ordered bits of each fact's highest score so far
 int* g_has = nullptr;               // [facts]: 1 = the fact has parts
 uint16_t *g_A = nullptr, *g_B = nullptr;   // fp16: [facts, layers, rank, n_in], [facts, layers, rank, n_embd]
-uint16_t* g_R = nullptr;            // fp16 [wide, n_embd], wide keys only: the same for every fact
-float* g_v = nullptr;               // [kWideRows, n_embd + wide]
+float* g_R = nullptr;               // [wide, n_embd], wide keys only: the same for every fact (fp16 in the file)
+float* g_v = nullptr;               // [kPromptRows, n_embd + wide]
+float* g_s = nullptr;               // [kPromptRows, facts]: products with the keys
 float g_cut = 0.0f;
 std::vector<std::string> g_ids;
 
@@ -70,13 +75,13 @@ __host__ __device__ __forceinline__ float unordered_(unsigned int u) {
 }
 
 // wide keys: v = [x, relu(R x)] for up to kWideRows tokens.  One block per row of R, one thread per token, so R is read once for all of them.
-__global__ void widen_kernel(const float* __restrict__ x, const uint16_t* __restrict__ R, float* __restrict__ v, const State* st, int T, int n, int wide,
+__global__ void widen_kernel(const float* __restrict__ x, const float* __restrict__ R, float* __restrict__ v, const State* st, int T, int n, int wide,
                              const int32_t* __restrict__ pos, int stride, long long p0) {
     __shared__ float row[kMaxEmbd];
     const int j = blockIdx.x, t = threadIdx.x;
     const long long first = pos != nullptr ? (long long) pos[0] : p0;
     if (!st->on || (first >= st->prompt && !st->along)) return;   // nothing in these rows is scored
-    for (int i = t; i < n; i += kWideRows) row[i] = half_(R[(int64_t) j * n + i]);
+    for (int i = t; i < n; i += kWideRows) row[i] = R[(int64_t) j * n + i];
     __syncthreads();
     if (t >= T) return;
     const float* xr = x + (int64_t) t * n;
@@ -85,6 +90,39 @@ __global__ void widen_kernel(const float* __restrict__ x, const uint16_t* __rest
     for (int i = 0; i < n; ++i) d = fmaf(xr[i], row[i], d);
     vr[n + j] = fmaxf(d, 0.0f);
     for (int i = j; i < n; i += wide) vr[i] = xr[i];
+}
+
+__global__ void to_float_kernel(const uint16_t* __restrict__ a, float* __restrict__ b, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * THREADS + threadIdx.x; i < n; i += (int64_t) gridDim.x * THREADS) b[i] = half_(a[i]);
+}
+
+// prompt chunks, one block per token: v's second part holds R x; x goes in front and the negative ones to zero
+__global__ void rectify_kernel(const float* __restrict__ x, float* __restrict__ v, int n, int wide) {
+    float* vr = v + (int64_t) blockIdx.x * (n + wide);
+    const float* xr = x + (int64_t) blockIdx.x * n;
+    for (int i = threadIdx.x; i < n + wide; i += THREADS) vr[i] = i < n ? xr[i] : fmaxf(vr[i], 0.0f);
+}
+
+// prompt chunks, one block per token: the products with the keys become scores
+__global__ void score_kernel(const float* __restrict__ v, const float* __restrict__ prod, const float* __restrict__ b, State* st, unsigned int* top, int facts,
+                             int width, long long p0) {
+    if (!st->on || p0 + blockIdx.x >= st->prompt) return;
+    __shared__ float sn[THREADS];
+    const float* vr = v + (int64_t) blockIdx.x * width;
+    float q = 0.0f;
+    for (int i = threadIdx.x; i < width; i += THREADS) q = fmaf(vr[i], vr[i], q);
+    sn[threadIdx.x] = q;
+    __syncthreads();
+    for (int h = THREADS / 2; h > 0; h /= 2) {
+        if ((int) threadIdx.x < h) sn[threadIdx.x] += sn[threadIdx.x + h];
+        __syncthreads();
+    }
+    const float len = fmaxf(sqrtf(sn[0]), 1e-12f);
+    for (int f = threadIdx.x; f < facts; f += THREADS) {
+        const unsigned int s = ordered_(prod[(int64_t) blockIdx.x * facts + f] / len + b[f]);
+        atomicMax(&top[f], s);
+        atomicMax(&st->best, ((unsigned long long) s << 32) | (unsigned int) f);
+    }
 }
 
 // one block per (token, fact)
@@ -236,19 +274,25 @@ bool minilora_load(const std::string& path, int64_t n_embd, int64_t n_layers, st
     }
     const size_t F = (size_t) h[4], N = (size_t) h[5], V = N + (size_t) wide, cells = F * (size_t) h[2] * (size_t) h[3];
     if (g_ids.size() != F) { err = "minilora: the ids do not match the facts"; return false; }
+    uint16_t* half = nullptr;
     if (!upload(f.get(), g_w, F * V) || !upload(f.get(), g_b, F) || !upload(f.get(), g_has, F) || !upload(f.get(), g_A, cells * (size_t) h[6]) ||
         !upload(f.get(), g_B, cells * N) ||
-        (wide > 0 && (!upload(f.get(), g_R, (size_t) wide * N) || cudaMalloc(&g_v, kWideRows * V * sizeof(float)) != cudaSuccess)) || cudaMalloc(&g_state, sizeof(State)) != cudaSuccess ||
+        (wide > 0 && (!upload(f.get(), half, (size_t) wide * N) || cudaMalloc(&g_R, (size_t) wide * N * sizeof(float)) != cudaSuccess ||
+                      cudaMalloc(&g_v, kPromptRows * V * sizeof(float)) != cudaSuccess || cudaMalloc(&g_s, kPromptRows * F * sizeof(float)) != cudaSuccess)) || cudaMalloc(&g_state, sizeof(State)) != cudaSuccess ||
         cudaMalloc(&g_top, F * sizeof(unsigned int)) != cudaSuccess ||
         cudaMalloc(&g_pend, F * kPending * sizeof(unsigned int)) != cudaSuccess) {
         err = "minilora: a short file, or no room on the device";
         return false;
     }
+    if (wide > 0) {
+        to_float_kernel<<<4096, THREADS>>>(half, g_R, (int64_t) wide * (int64_t) N);
+        if (cudaDeviceSynchronize() != cudaSuccess || cudaFree(half) != cudaSuccess) { err = "minilora: the wide keys could not be prepared"; return false; }
+    }
     g_info.gate_layer = h[0]; g_info.first = h[1]; g_info.n_layers = h[2]; g_info.rank = h[3]; g_info.n_facts = h[4];
     g_info.n_embd = h[5]; g_info.n_in = h[6]; g_info.wide = wide; g_info.loaded = true;
     minilora_begin(0, false);
     std::fprintf(stderr, "strata: minilora: %d facts, rank %d, layers %d-%d, key at layer %d (%d numbers), cut %.4f, %.0f MiB on the device\n", h[4], h[3],
-                 h[1], h[1] + h[2] - 1, h[0], (int) V, g_cut, (double) (cells * ((size_t) h[6] + N) * 2 + F * V * 4 + (size_t) wide * N * 2) / 1048576.0);
+                 h[1], h[1] + h[2] - 1, h[0], (int) V, g_cut, (double) (cells * ((size_t) h[6] + N) * 2 + F * V * 4 + (size_t) wide * N * 4) / 1048576.0);
     return true;
 }
 
@@ -315,6 +359,27 @@ std::string minilora_report(float& score, long long& rows) {
 void minilora_gate(const float* x, int64_t T, const int32_t* pos, int pos_stride, int64_t p0, void* stream) {
     commit_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(g_state, g_top, g_pend, g_info.n_facts, pos, (long long) p0);
     const int n = (int) g_info.n_embd, wide = g_info.wide;
+#ifdef STRATA_USE_HIP
+    if (wide > 0 && pos == nullptr && T >= kWideRows / 4) {   // a chunk of a prompt
+        static hipblasHandle_t blas = nullptr;
+        const auto ok = [](hipblasStatus_t e) { if (e != HIPBLAS_STATUS_SUCCESS) throw std::runtime_error("minilora: a matrix product failed"); };
+        if (blas == nullptr) ok(hipblasCreate(&blas));
+        ok(hipblasSetStream(blas, (hipStream_t) stream));
+        const float one = 1.0f, zero = 0.0f;
+        const int width = n + wide, facts = g_info.n_facts;
+        for (int64_t a = 0; a < T; a += kPromptRows) {
+            const int rows = (int) std::min<int64_t>(kPromptRows, T - a);
+            const float* xa = x + a * n;
+            ok(hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, wide, rows, n, &one, g_R, n, xa, n, &zero, g_v + n, width));
+            rectify_kernel<<<(unsigned) rows, THREADS, 0, (cudaStream_t) stream>>>(xa, g_v, n, wide);
+            ok(hipblasSgemm(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, facts, rows, width, &one, g_w, width, g_v, width, &zero, g_s, facts));
+            score_kernel<<<(unsigned) rows, THREADS, 0, (cudaStream_t) stream>>>(g_v, g_s, g_b, g_state, g_top, facts, width, (long long) (p0 + a));
+        }
+        choose_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(g_state, g_top, g_cut, facts);
+        check("minilora_gate");
+        return;
+    }
+#endif
     for (int64_t a = 0; a < T; a += wide > 0 ? kWideRows : T) {
         const int64_t rows = wide > 0 ? std::min<int64_t>(kWideRows, T - a) : T;
         const float* v = x + a * n;
