@@ -24,6 +24,8 @@ constexpr int kWideRows = 64;         // rows widened together (wide keys)
 constexpr int kPromptRows = 256;      // the same while a prompt is read in chunks: matrix products (HIP)
 constexpr int kMaxEmbd = 4096;        // a row of R in shared memory
 
+enum { kSum, kScale, kCap, kPick, kShare };   // as they are; times `scale`; the sum no longer than the longest part; the longest alone; each by its share of the squared lengths
+
 struct State {                      // on the device; written by the host only between requests
     unsigned long long best;        // the ordered bits of the highest score << 32 | its fact; 0 = nothing scored
     int open[kMaxOpen];             // the facts whose parts act, -1 = none; filled in the order they opened
@@ -32,6 +34,8 @@ struct State {                      // on the device; written by the host only b
     int along;                      // 1 = the keys go on reading along the reply; 0 = the prompt alone decides
     int replying;                   // 1 = the keys have read a token of the reply
     int pending[kPending];          // the last window's reply rows: their positions, -1 = none
+    int mix;                        // how two or more open parts act on a token: kSum...
+    float scale;                    // kScale: each part times this
     int told;                       // 1 = `open` was given with the request (tests): the keys only report
     unsigned long long rows;        // layer `first` rows a part was applied to
     int prompt;                     // the prompt's length
@@ -204,34 +208,64 @@ __global__ void apply_kernel(const void* __restrict__ k, int64_t ldk, float* __r
     const int t = blockIdx.x;
     const long long p = pos != nullptr ? (long long) pos[(int64_t) t * stride] : p0 + t;
     if (!st->on || p < st->prompt - 1) return;
-    __shared__ float part[THREADS], a[kMaxRank];
-    bool acted = false;
-    for (int slot = 0; slot < st->most; ++slot) {
-    const int f = st->open[slot];
-    if (f < 0 || !has[f]) continue;
-    acted = true;
-    const uint16_t* Af = A + ((int64_t) f * n_layers + layer) * rank * n_in;
-    const uint16_t* Bf = B + ((int64_t) f * n_layers + layer) * rank * n;
-    for (int r = 0; r < rank; ++r) {
-        float d = 0.0f;
-        for (int i = threadIdx.x; i < n_in; i += THREADS) {
-            const float v = HALF ? half_(((const uint16_t*) k)[(int64_t) t * ldk + i]) : ((const float*) k)[(int64_t) t * ldk + i];
-            d = fmaf(v, half_(Af[(int64_t) r * n_in + i]), d);
-        }
+    __shared__ float part[THREADS], a[kMaxOpen][kMaxRank];
+    int slots[kMaxOpen], open = 0;
+    for (int slot = 0; slot < st->most; ++slot)
+        if (st->open[slot] >= 0 && has[st->open[slot]]) slots[open++] = st->open[slot];
+    const bool acted = open > 0;
+    const auto reduce = [&](float d) {   // the threads' sum, the same number for all of them
         part[threadIdx.x] = d;
         __syncthreads();
-        if (threadIdx.x == 0) {
-            for (int i = 1; i < THREADS; ++i) d += part[i];
-            a[r] = d;
+        for (int h = THREADS / 2; h > 0; h /= 2) {
+            if ((int) threadIdx.x < h) part[threadIdx.x] += part[threadIdx.x + h];
+            __syncthreads();
         }
+        const float all = part[0];
         __syncthreads();
+        return all;
+    };
+    for (int o = 0; o < open; ++o) {
+        const uint16_t* Af = A + ((int64_t) slots[o] * n_layers + layer) * rank * n_in;
+        for (int r = 0; r < rank; ++r) {
+            float d = 0.0f;
+            for (int i = threadIdx.x; i < n_in; i += THREADS) {
+                const float v = HALF ? half_(((const uint16_t*) k)[(int64_t) t * ldk + i]) : ((const float*) k)[(int64_t) t * ldk + i];
+                d = fmaf(v, half_(Af[(int64_t) r * n_in + i]), d);
+            }
+            const float all = reduce(d);
+            if (threadIdx.x == 0) a[o][r] = all;
+            __syncthreads();
+        }
+    }
+    const auto delta = [&](int o, int i) {
+        const uint16_t* Bf = B + ((int64_t) slots[o] * n_layers + layer) * rank * n;
+        float d = 0.0f;
+        for (int r = 0; r < rank; ++r) d = fmaf(half_(Bf[(int64_t) r * n + i]), a[o][r], d);
+        return d;
+    };
+    float w[kMaxOpen];
+    for (int o = 0; o < open; ++o) w[o] = st->mix == kScale && open > 1 ? st->scale : 1.0f;
+    if (open > 1 && st->mix >= kCap) {
+        float own[kMaxOpen] = {}, sum = 0.0f, longest = 0.0f, total = 0.0f;
+        for (int i = threadIdx.x; i < n; i += THREADS) {
+            float y1 = 0.0f;
+            for (int o = 0; o < open; ++o) { const float d = delta(o, i); own[o] = fmaf(d, d, own[o]); y1 += d; }
+            sum = fmaf(y1, y1, sum);
+        }
+        sum = reduce(sum);
+        int first = 0;
+        for (int o = 0; o < open; ++o) {
+            own[o] = reduce(own[o]);
+            total += own[o];
+            if (own[o] > longest) { longest = own[o]; first = o; }
+        }
+        for (int o = 0; o < open; ++o)
+            w[o] = st->mix == kCap ? fminf(1.0f, sqrtf(longest / fmaxf(sum, 1e-30f))) : st->mix == kPick ? (o == first ? 1.0f : 0.0f) : own[o] / fmaxf(total, 1e-30f);
     }
     for (int i = threadIdx.x; i < n; i += THREADS) {
         float d = 0.0f;
-        for (int r = 0; r < rank; ++r) d = fmaf(half_(Bf[(int64_t) r * n + i]), a[r], d);
-        y[(int64_t) t * n + i] += d;
-    }
-    __syncthreads();
+        for (int o = 0; o < open; ++o) if (w[o] != 0.0f) d = fmaf(w[o], delta(o, i), d);
+        if (open > 0) y[(int64_t) t * n + i] += d;
     }
     if (threadIdx.x == 0 && layer == 0 && acted) atomicAdd(&st->rows, 1ull);
 }
@@ -299,10 +333,10 @@ bool minilora_load(const std::string& path, int64_t n_embd, int64_t n_layers, st
 void minilora_begin(int64_t n_prompt, bool on) {
     if (!g_info.loaded) return;
     State s{};
-    s.prompt = (int) n_prompt; s.on = on ? 1 : 0; s.most = 1;
+    s.prompt = (int) n_prompt; s.on = on ? 1 : 0; s.most = 1; s.mix = kPick; s.scale = 1.0f;
     for (int& o : s.open) o = -1;
     for (int& o : s.pending) o = -1;
-    // tests: STRATA_MINILORA_SWITCH=<file>, read at every request: "most=<1-8> next=<cut of the further facts> along=<0|1> told=<id,id>" (told=- : all shut)
+    // tests: STRATA_MINILORA_SWITCH=<file>, read at every request: "most=<1-8> next=<cut of the further facts> along=<0|1> told=<id,id> mix=<0-4> scale=<x>" (told=- : all shut)
     static const char* const path = std::getenv("STRATA_MINILORA_SWITCH");
     if (on && path != nullptr) {
         if (std::unique_ptr<std::FILE, Close> f{std::fopen(path, "r")}; f) {
@@ -312,6 +346,8 @@ void minilora_begin(int64_t n_prompt, bool on) {
             if (const char* q = std::strstr(buf, "most=")) s.most = std::max(1, std::min(kMaxOpen, std::atoi(q + 5)));
             if (const char* q = std::strstr(buf, "next=")) s.next = std::strtof(q + 5, nullptr);
             if (const char* q = std::strstr(buf, "along=")) s.along = std::atoi(q + 6) != 0;
+            if (const char* q = std::strstr(buf, "mix=")) s.mix = std::max(0, std::min((int) kShare, std::atoi(q + 4)));
+            if (const char* q = std::strstr(buf, "scale=")) s.scale = std::strtof(q + 6, nullptr);
             if (const char* q = std::strstr(buf, "told=")) {
                 s.told = 1;
                 const std::string ids = std::string(q + 5).substr(0, std::strcspn(q + 5, " \n"));
