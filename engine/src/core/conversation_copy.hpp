@@ -12,6 +12,8 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
+#include <cstdint>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -37,7 +39,13 @@ namespace strata::core::conversation_detail {
 /// more and the copy failed with "out of memory" (#3350, #3470).  Now a thread hands its handles back to a process-wide
 /// pool when it ends and the next thread takes them: the number of handles is the number of threads copying at once.
 /// The pool is leaked on purpose (a thread may end after the statics are gone).
+/// A page-locked block, two halves used in turn, for copies between a card and ordinary host memory (copy_pageable below).
+struct CopyStage {
+    static constexpr size_t half = (size_t) 8 << 20;
+    uint8_t* mem = nullptr;
+};
 struct CopyHandlePool {
+    std::vector<CopyStage> stages;                    // free ones (page-locked memory is good for every device)
     std::mutex mu;
     std::vector<std::vector<cudaStream_t>> streams;   // free ones, by device
     std::vector<std::vector<cudaEvent_t>> events;
@@ -62,12 +70,14 @@ inline long copy_events_created() {
 struct ThreadCopyHandles {
     std::vector<cudaStream_t> streams;   // by device, nullptr = none yet
     std::vector<cudaEvent_t> events;
+    CopyStage stage;
     ThreadCopyHandles() = default;
     ThreadCopyHandles(const ThreadCopyHandles&) = delete;
     ThreadCopyHandles& operator=(const ThreadCopyHandles&) = delete;
     ~ThreadCopyHandles() {
         CopyHandlePool& p = copy_handle_pool();
         std::lock_guard<std::mutex> lk(p.mu);
+        if (stage.mem) p.stages.push_back(stage);
         if (p.streams.size() < streams.size()) p.streams.resize(streams.size());
         if (p.events.size() < events.size()) p.events.resize(events.size());
         for (size_t d = 0; d < streams.size(); ++d)
@@ -142,6 +152,73 @@ inline void background_thread_placement() {
 #endif
 }
 
+#if defined(STRATA_USE_HIP)
+/// Ordinary host memory on one side, the card on the other?  (Page-locked memory and device aliases are known to HIP.)
+inline bool pageable_copy(const void* dst, const void* src, bool& to_device) {
+    const auto known = [](const void* p) {
+        hipPointerAttribute_t a{};
+        if (hipPointerGetAttributes(&a, p) == hipSuccess && a.type != hipMemoryTypeUnregistered) return true;
+        (void) hipGetLastError();
+        return false;
+    };
+    const bool d = known(dst), s = known(src);
+    to_device = d;
+    return d != s;
+}
+
+/// Handed ordinary memory, the HIP runtime page-locks and maps it for that one copy, at addresses malloc uses again and
+/// again; amdgpu can still hold an address' old translation: "an illegal memory access was encountered", or bytes from the
+/// wrong place (upstream #10402, the same fault).  So the card only sees one block, mapped once.  Complete on return.
+inline cudaError_t copy_pageable(void* dst, const void* src, size_t bytes, bool to_device, cudaStream_t s) {
+    CopyStage& st = thread_copy_handles().stage;
+    if (!st.mem) {
+        CopyHandlePool& p = copy_handle_pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        if (!p.stages.empty()) { st = p.stages.back(); p.stages.pop_back(); }
+        else {
+            void* m = nullptr;
+            if (const cudaError_t e = cudaHostAlloc(&m, 2 * CopyStage::half, cudaHostAllocDefault); e != cudaSuccess) return e;
+            st.mem = static_cast<uint8_t*>(m);
+            void* q = nullptr;   // mapping and unmapping another block makes amdgpu renew the translations before the first use
+            if (cudaHostAlloc(&q, (size_t) 4 << 20, cudaHostAllocDefault) == cudaSuccess) (void) cudaFreeHost(q);
+            else (void) cudaGetLastError();
+        }
+    }
+    auto* d = static_cast<uint8_t*>(dst);
+    auto* h = static_cast<const uint8_t*>(src);
+    cudaError_t e = cudaSuccess;
+    // One half is on its way to or from the card while the processor empties or fills the other.
+    size_t n = std::min(CopyStage::half, bytes);
+    if (to_device) {
+        std::memcpy(st.mem, h, n);
+        int i = 0;
+        for (size_t off = 0; off < bytes && e == cudaSuccess; i ^= 1) {
+            e = cudaMemcpyAsync(d + off, st.mem + (size_t) i * CopyStage::half, n, cudaMemcpyDefault, s);
+            off += n;
+            n = std::min(CopyStage::half, bytes - off);
+            if (e == cudaSuccess && n) std::memcpy(st.mem + (size_t) (i ^ 1) * CopyStage::half, h + off, n);
+            const cudaError_t w = cudaStreamSynchronize(s);
+            if (e == cudaSuccess) e = w;
+            core::progress_beat();
+        }
+        return e;
+    }
+    e = cudaMemcpyAsync(st.mem, h, n, cudaMemcpyDefault, s);
+    int i = 0;
+    for (size_t off = 0; off < bytes && e == cudaSuccess; i ^= 1) {
+        if ((e = cudaStreamSynchronize(s)) != cudaSuccess) break;
+        const size_t at = off, k = n;
+        off += n;
+        n = std::min(CopyStage::half, bytes - off);
+        if (n) e = cudaMemcpyAsync(st.mem + (size_t) (i ^ 1) * CopyStage::half, h + off, n, cudaMemcpyDefault, s);
+        std::memcpy(d + at, st.mem + (size_t) i * CopyStage::half, k);
+        core::progress_beat();
+    }
+    if (e != cudaSuccess) (void) cudaStreamSynchronize(s);   // nothing of a failed copy may still be on its way
+    return e;
+}
+#endif
+
 /// `queued`: the copy is only queued on the private stream, and the caller synchronizes the device (or orders a
 /// later launch after it with order_after_queued) before anything reads the target or writes the source.
 inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bool queued = false) {
@@ -152,6 +229,9 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bo
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
     if (e != cudaSuccess) return e;
+#if defined(STRATA_USE_HIP)
+    if (bool to_device = false; bytes && pageable_copy(dst, src, to_device)) return copy_pageable(dst, src, bytes, to_device, s);
+#endif
     e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
     if (e != cudaSuccess || queued) return e;
     e = cudaStreamSynchronize(s);
