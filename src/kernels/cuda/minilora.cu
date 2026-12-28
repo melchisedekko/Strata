@@ -38,6 +38,7 @@ struct State {                      // on the device; written by the host only b
     float scale;                    // kScale: each part times this
     int told;                       // 1 = `open` was given with the request (tests): the keys only report
     unsigned long long rows;        // layer `first` rows a part was applied to
+    unsigned long long won[kMaxOpen];   // kPick, two or more open: how many times (tokens x layers) each part was the one that acted
     int prompt;                     // the prompt's length
     int on;
 };
@@ -259,6 +260,7 @@ __global__ void apply_kernel(const void* __restrict__ k, int64_t ldk, float* __r
             total += own[o];
             if (own[o] > longest) { longest = own[o]; first = o; }
         }
+        if (threadIdx.x == 0 && st->mix == kPick) atomicAdd(&st->won[first], 1ull);
         for (int o = 0; o < open; ++o)
             w[o] = st->mix == kCap ? fminf(1.0f, sqrtf(longest / fmaxf(sum, 1e-30f))) : st->mix == kPick ? (o == first ? 1.0f : 0.0f) : own[o] / fmaxf(total, 1e-30f);
     }
@@ -385,6 +387,12 @@ std::string minilora_report(float& score, long long& rows) {
             }
             std::fprintf(stderr, "strata: minilora top:%s\n", line.c_str());
         }
+    }
+    if (top && s.most > 1 && s.open[1] >= 0) {
+        std::string line;
+        for (int slot = 0; slot < s.most; ++slot)
+            if (s.open[slot] >= 0) line += " " + g_ids[(size_t) s.open[slot]] + ":" + std::to_string(s.won[slot]);
+        std::fprintf(stderr, "strata: minilora acted:%s\n", line.c_str());
     }
     std::string out;
     for (int slot = 0; slot < s.most; ++slot)
