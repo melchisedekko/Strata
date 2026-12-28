@@ -264,6 +264,7 @@ void minilora_begin(int64_t n_prompt, bool on) {
         if (std::unique_ptr<std::FILE, Close> f{std::fopen(path, "r")}; f) {
             char buf[1024] = {};
             buf[std::fread(buf, 1, sizeof buf - 1, f.get())] = 0;
+            std::fprintf(stderr, "strata: minilora: asked %.200s\n", std::string(buf).substr(0, std::strcspn(buf, "\n")).c_str());   // the caller may change the file now
             if (const char* q = std::strstr(buf, "most=")) s.most = std::max(1, std::min(kMaxOpen, std::atoi(q + 5)));
             if (const char* q = std::strstr(buf, "next=")) s.next = std::strtof(q + 5, nullptr);
             if (const char* q = std::strstr(buf, "along=")) s.along = std::atoi(q + 6) != 0;
