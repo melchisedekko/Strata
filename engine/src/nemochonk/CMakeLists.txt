@@ -206,6 +206,7 @@ if(_nc_standalone OR STRATA_BUILD_TESTS)
   add_test(NAME nc_unit_test COMMAND nc_unit_test)
 endif()
 
+if(NOT NEMOCHONK_HIP)  # local: ncx targets link CUDA:: libraries (upstream #12054)
 # ---- ncx: .strata v3.1 pack runtime (nc-cuda lane): PR kernels + codec-aware routed experts ----
 enable_language(C)
 set(_ncx_zd "${_engine_root}/third_party/zstd-dec")
@@ -289,3 +290,4 @@ target_compile_options(ncx_cpu_expert_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O
 if(_nc_target_cuda_archs)
   set_target_properties(ncx_cpu_expert_test PROPERTIES CUDA_ARCHITECTURES "${_nc_target_cuda_archs}")
 endif()
+endif()  # NOT NEMOCHONK_HIP
