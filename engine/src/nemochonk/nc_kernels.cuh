@@ -285,7 +285,8 @@ void nc_mxfp4_experts_gpu_batched(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int n_tasks, int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* partial_out = nullptr);
 
 struct GpuExpertGroup {
     const uint8_t* w1_packed;
@@ -311,7 +312,14 @@ void nc_mxfp4_experts_gpu_grouped(
     __nv_bfloat16* inter_scratch,
     float* latent_accum,
     int latent_dim, int inter_dim, float clamp_scale,
-    cudaStream_t stream, bool use_tc = false);
+    cudaStream_t stream, bool use_tc = false,
+    float* partial_out = nullptr);
+
+// Deterministic routed-expert reduction: out[t * L + r] = sum over the token's GPU expert partials
+// in the fixed slot_list order (-1 terminator per token). slot_list == nullptr means contiguous
+// partials 0..n_slots-1 for T == 1.
+void nc_moe_partial_reduce(const float* partial, const int32_t* d_slot_list, float* out,
+                           int T, int n_slots, int L, cudaStream_t stream);
 
 void nc_kquant_experts_gpu_batched(
     NcQuantType w1_qt, NcQuantType w2_qt,

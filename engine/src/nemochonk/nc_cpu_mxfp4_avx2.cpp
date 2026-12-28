@@ -181,20 +181,22 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
         const __m128i q0 = _mm_unpacklo_epi8(lo, hi);
         const __m128i q1 = _mm_unpackhi_epi8(lo, hi);
 
-        const __m256 w0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), vs);
-        const __m256 w1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), vs);
-        const __m256 w2 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), vs);
-        const __m256 w3 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), vs);
+        // Same per-block accumulation as the single-token path (gemv_4rows / dot): sum the four
+        // 8-wide vectors first, then multiply once by 0.5*scale and add to the running total. That
+        // keeps one token's result bit-identical whether it is decoded alone or in a verify window.
+        const __m256 qf0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0));
+        const __m256 qf1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8)));
+        const __m256 qf2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1));
+        const __m256 qf3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8)));
 
         const int off = b << 5;
         for (int m = 0; m < cnt; ++m) {
             const float* xb = x_ptrs[m] + off;
-            __m256 a = acc[m];
-            a = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xb + 0),  a);
-            a = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb + 8),  a);
-            a = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xb + 16), a);
-            a = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xb + 24), a);
-            acc[m] = a;
+            __m256 ba = _mm256_mul_ps(qf0, _mm256_loadu_ps(xb + 0));
+            ba = _mm256_fmadd_ps(qf1, _mm256_loadu_ps(xb + 8),  ba);
+            ba = _mm256_fmadd_ps(qf2, _mm256_loadu_ps(xb + 16), ba);
+            ba = _mm256_fmadd_ps(qf3, _mm256_loadu_ps(xb + 24), ba);
+            acc[m] = _mm256_fmadd_ps(ba, vs, acc[m]);
         }
     }
     for (int m = 0; m < cnt; ++m) out_m[m] = hsum256_ps_avx2(acc[m]);

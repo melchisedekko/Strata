@@ -269,6 +269,7 @@ struct alignas(16) GpuGroupPacket {
     GpuExpertGroup groups[MAX_TASKS];
     int32_t        tok_idx[MAX_TASKS];
     float          weights[MAX_TASKS];
+    int32_t        slot_list[MAX_TASKS];
 };
 
 struct GpuCtx {
@@ -373,6 +374,8 @@ struct GpuCtx {
     float*         d_latent_cpu_in = nullptr;
     __nv_bfloat16* d_latent_normed = nullptr;
     __nv_bfloat16* d_moe_inter = nullptr;
+    float*          d_moe_partial = nullptr;    // deterministic routed-expert partials [(T*K), L]
+    int32_t*        d_moe_slot_list = nullptr;  // per-token list of partial slots [(T, K)], -1 terminated
 
     const uint8_t** d_w1_ptrs = nullptr;
     const uint8_t** d_s1_ptrs = nullptr;
@@ -393,6 +396,7 @@ struct GpuCtx {
     int32_t* h_task_tok = nullptr;
     float*   h_task_wt = nullptr;
     GpuExpertGroup* h_groups = nullptr;
+    int32_t* h_moe_slot_list = nullptr;
 
     // Event-pipelined MoE dispatch (zero GPU-idle stream syncs + single D2H router & H2D task/group packet rings!)
     uint8_t*        d_router_d2h = nullptr;
@@ -490,6 +494,7 @@ struct GpuCtx {
         free_host(h_w2_ptrs); free_host(h_s2_ptrs);
         free_host(h_task_tok); free_host(h_task_wt);
         free_host(h_groups);
+        free_host(h_moe_slot_list);
         free_host(h_task_pkt);
         free_host(h_group_pkt);
         free_host(h_router_d2h);
@@ -697,6 +702,7 @@ struct NcEngine::Impl {
         return true;
     }
     std::vector<float> h_spec_logits;      // one verify row of logits for MTP speculative sampling
+    std::vector<float> cpu_partial_buf_;   // per-(token, rank) CPU expert partials for deterministic reduce
     int fp8_linear_count = 0;
     int kquant_linear_count = 0;
     int kquant_expert_count = 0;
@@ -2249,6 +2255,11 @@ struct NcEngine::Impl {
         int  n_gpu_groups = 0;
         int  n_peer_tasks = 0;
         int  n_peer_groups = 0;
+        float* det_partial = nullptr;
+        const int32_t* det_slot_list = nullptr;
+        float* cpu_partial = nullptr;
+        const int32_t* cpu_slot_list = nullptr;
+        std::vector<int32_t> cpu_slot_list_host;
         int  pkt_slot = -1;
         int  peer_pkt_slot = -1;
         int  grp_pkt_slot = -1;
@@ -2402,6 +2413,8 @@ struct NcEngine::Impl {
                 plan.peer_pkt_slot = pslot_pkt;
                 pp = peer.h_task_pkt + pslot_pkt;
             }
+            plan.cpu_slot_list_host.assign((size_t)K, -1);
+            int cpu_flat = 0;
             for (int k = 0; k < K; ++k) {
                 int e = h_tids[k];
                 if (e < 0 || e >= E) continue;
@@ -2462,6 +2475,9 @@ struct NcEngine::Impl {
                     cg.count     = 1;
                     cg.token_idx[0] = 0;
                     cg.weight[0]    = wt;
+                    cg.out_slot[0]  = cpu_flat;
+                    plan.cpu_slot_list_host[(size_t)k] = cpu_flat;
+                    ++cpu_flat;
                     plan.cpu_groups.push_back(cg);
                     if (promote_thresh > 0 && !m.pinned_mxfp4_no_host && m.vram_slots > 0 &&
                         (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT) &&
@@ -2472,6 +2488,18 @@ struct NcEngine::Impl {
             }
             plan.n_gpu_tasks = gcnt;
             plan.n_peer_tasks = pcnt;
+            if (cpu_flat > 0) {
+                const size_t need = (size_t)T * (size_t)K * (size_t)L;
+                if (cpu_partial_buf_.size() < need) cpu_partial_buf_.resize(need);
+                plan.cpu_partial = cpu_partial_buf_.data();
+                plan.cpu_slot_list = plan.cpu_slot_list_host.data();
+            }
+            if (!m.is_kquant && g.d_moe_partial != nullptr && gcnt > 0) {
+                // Deterministic routed-expert accumulation: w2 writes one partial per task,
+                // then a fixed-order reduce sums them into latent_accum.
+                plan.det_partial = g.d_moe_partial;
+                plan.det_slot_list = nullptr;  // T == 1: partials 0..gcnt-1, summed in task order
+            }
             if (gcnt > 0) {
                 if (hp) {
                     cudaMemcpyAsync(g.d_task_pkt + pkt_slot, hp, sizeof(GpuTaskPacket),
@@ -2579,12 +2607,19 @@ struct NcEngine::Impl {
             GpuExpertGroup* g_grps_dst = hgp ? hgp->groups  : g.h_groups;
             int32_t*        g_toks_dst = hgp ? hgp->tok_idx : g.h_task_tok;
             float*          g_wts_dst  = hgp ? hgp->weights : g.h_task_wt;
+            int32_t*        g_slots_dst = hgp ? hgp->slot_list : g.h_moe_slot_list;
             GpuExpertGroup* p_grps_dst = php ? php->groups  : peer.h_groups;
             int32_t*        p_toks_dst = php ? php->tok_idx : peer.h_task_tok;
             float*          p_wts_dst  = php ? php->weights : peer.h_task_wt;
 
             int tok_off = 0, grp_cnt = 0;
             int p_tok_off = 0, p_grp_cnt = 0;
+            const bool det_ok = !m.is_kquant && g.d_moe_partial != nullptr && g.d_moe_slot_list != nullptr;
+            if (det_ok) {
+                for (int i = 0; i < T * K; ++i) g_slots_dst[i] = -1;
+            }
+            plan.cpu_slot_list_host.assign((size_t)T * (size_t)K, -1);
+            int cpu_flat = 0;
             const bool use_pcie_cold =
                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
@@ -2604,8 +2639,21 @@ struct NcEngine::Impl {
                         grp.count      = c;
                         g_grps_dst[grp_cnt++] = grp;
                         for (int j = 0; j < c; ++j) {
-                            g_toks_dst[tok_off + j] = gb[i + j].first;
+                            const int32_t tok_id = gb[i + j].first;
+                            g_toks_dst[tok_off + j] = tok_id;
                             g_wts_dst[tok_off + j]  = gb[i + j].second;
+                            if (det_ok) {
+                                // Slot list indexed by the token's router rank k, so the reduce sums a
+                                // token's GPU experts in the same k order as the T == 1 batched path.
+                                const int flat_idx = tok_off + j;
+                                for (int kk = 0; kk < K; ++kk) {
+                                    const int32_t ki = tok_id * K + kk;
+                                    if (h_tids[ki] == e && g_slots_dst[ki] < 0) {
+                                        g_slots_dst[ki] = flat_idx;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         tok_off += c;
                     }
@@ -2649,8 +2697,19 @@ struct NcEngine::Impl {
                             cg.w2_scale  = m.host_w2_s(e);
                             cg.count     = c;
                             for (int j = 0; j < c; ++j) {
-                                cg.token_idx[j] = cb[i + j].first;
+                                const int32_t tok_id = cb[i + j].first;
+                                cg.token_idx[j] = tok_id;
                                 cg.weight[j]    = cb[i + j].second;
+                                cg.out_slot[j]  = cpu_flat;
+                                // Map (token, rank k) -> CPU partial slot, same k order as T == 1.
+                                for (int kk = 0; kk < K; ++kk) {
+                                    const int32_t ki = tok_id * K + kk;
+                                    if (h_tids[ki] == e && plan.cpu_slot_list_host[(size_t)ki] < 0) {
+                                        plan.cpu_slot_list_host[(size_t)ki] = cpu_flat;
+                                        break;
+                                    }
+                                }
+                                ++cpu_flat;
                             }
                             plan.cpu_groups.push_back(cg);
                         }
@@ -2661,6 +2720,18 @@ struct NcEngine::Impl {
             plan.n_gpu_groups = grp_cnt;
             plan.n_peer_tasks = p_tok_off;
             plan.n_peer_groups = p_grp_cnt;
+            if (cpu_flat > 0) {
+                const size_t need = (size_t)T * (size_t)K * (size_t)L;
+                if (cpu_partial_buf_.size() < need) cpu_partial_buf_.resize(need);
+                plan.cpu_partial = cpu_partial_buf_.data();
+                plan.cpu_slot_list = plan.cpu_slot_list_host.data();
+            }
+            if (det_ok && grp_cnt > 0) {
+                plan.det_partial = g.d_moe_partial;
+                plan.det_slot_list = hgp
+                    ? &(g.d_group_pkt + plan.grp_pkt_slot)->slot_list[0]
+                    : g.d_moe_slot_list;
+            }
             if (grp_cnt > 0) {
                 if (hgp) {
                     cudaMemcpyAsync(g.d_group_pkt + plan.grp_pkt_slot, hgp, sizeof(GpuGroupPacket),
@@ -2669,6 +2740,8 @@ struct NcEngine::Impl {
                     cudaMemcpyAsync(g.d_groups, g.h_groups, (size_t)grp_cnt * sizeof(GpuExpertGroup), cudaMemcpyHostToDevice, g.stream);
                     cudaMemcpyAsync(g.d_task_tok, g.h_task_tok, (size_t)tok_off * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
                     cudaMemcpyAsync(g.d_task_wt, g.h_task_wt, (size_t)tok_off * sizeof(float), cudaMemcpyHostToDevice, g.stream);
+                    if (det_ok && g.d_moe_slot_list)
+                        cudaMemcpyAsync(g.d_moe_slot_list, g.h_moe_slot_list, (size_t)T * K * sizeof(int32_t), cudaMemcpyHostToDevice, g.stream);
                     cudaEventRecord(g.ev_h2d_groups, g.stream);
                     g.h2d_groups_pending = true;
                 }
@@ -2801,7 +2874,8 @@ struct NcEngine::Impl {
             if (overlap_cpu) {
                 cpu_pool->start_groups_async(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
                                              h_latf, h_cpu, T, L,
-                                             cfg.expert_hidden_dim, cfg.clamp_scale);
+                                             cfg.expert_hidden_dim, cfg.clamp_scale,
+                                             plan.cpu_partial);
                 plan.cpu_async_started = true;
             }
         }
@@ -2846,13 +2920,21 @@ struct NcEngine::Impl {
                 nc_mxfp4_experts_gpu_batched(
                     g.d_latent_in, dp_w1, dp_s1, dp_w2, dp_s2,
                     dp_tk, dp_wt, g.d_moe_inter, g.d_latent_accum,
-                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream);
+                    plan.n_gpu_tasks, L, I, cfg.clamp_scale, g.stream,
+                    plan.det_partial);
+                if (plan.det_partial != nullptr)
+                    nc_moe_partial_reduce(plan.det_partial, nullptr, g.d_latent_accum,
+                                          1, plan.n_gpu_tasks, L, g.stream);
             } else {
                 nc_mxfp4_experts_gpu_grouped(
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4),
+                    plan.det_partial);
+                if (plan.det_partial != nullptr)
+                    nc_moe_partial_reduce(plan.det_partial, plan.det_slot_list, g.d_latent_accum,
+                                          T, cfg.num_experts_per_tok, L, g.stream);
             }
         }
 
@@ -2952,7 +3034,24 @@ struct NcEngine::Impl {
                 const size_t lat_off = sd2h ? (single_d2h_ids_bytes(T, cfg.num_experts_per_tok) + single_d2h_wts_bytes(T, cfg.num_experts_per_tok)) : 0u;
                 const float* h_lat_sync = sd2h ? reinterpret_cast<const float*>(g.h_router_d2h + lat_off) : g.h_latent_in;
                 cpu_pool->run_groups(plan.cpu_groups.data(), (int)plan.cpu_groups.size(),
-                                     h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale);
+                                     h_lat_sync, h_cpu, T, L, I, cfg.clamp_scale,
+                                     plan.cpu_partial);
+            }
+            if (plan.cpu_partial != nullptr && plan.cpu_slot_list != nullptr) {
+                // Deterministic per-token CPU expert sum in router-rank order: identical for a
+                // token decoded alone and the same token inside a verify window.
+                const int K = cfg.num_experts_per_tok;
+                const int32_t* sl = plan.cpu_slot_list;
+                for (int t = 0; t < T; ++t) {
+                    float* dst = h_cpu + (size_t)t * (size_t)L;
+                    std::memset(dst, 0, (size_t)L * sizeof(float));
+                    for (int k = 0; k < K; ++k) {
+                        const int32_t id = sl[(size_t)t * (size_t)K + (size_t)k];
+                        if (id < 0) continue;
+                        const float* src = plan.cpu_partial + (size_t)id * (size_t)L;
+                        for (int r = 0; r < L; ++r) dst[r] += src[r];
+                    }
+                }
             }
             cudaMemcpyAsync(g.d_latent_cpu_in, h_cpu, (size_t)T * L * sizeof(float),
                             cudaMemcpyHostToDevice, g.stream);
@@ -3543,6 +3642,8 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         if (!(g.d_latent_cpu_in = g.dev_alloc<float>((size_t)Tmax * L, err))) return false;
         if (!(g.d_latent_normed = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * L, err))) return false;
         if (!(g.d_moe_inter     = g.dev_alloc<__nv_bfloat16>((size_t)Tmax * K * I, err))) return false;
+        if (!(g.d_moe_partial   = g.dev_alloc<float>((size_t)Tmax * K * L, err))) return false;
+        if (!(g.d_moe_slot_list = g.dev_alloc<int32_t>((size_t)Tmax * K, err))) return false;
 
         if (!(g.d_w1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
         if (!(g.d_s1_ptrs  = g.dev_alloc<const uint8_t*>((size_t)Tmax * K, err))) return false;
@@ -3570,6 +3671,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_tok, (size_t)Tmax * K * sizeof(int32_t)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_task_wt, (size_t)Tmax * K * sizeof(float)));
         NC_CUDA_CHECK(cudaMallocHost(&g.h_groups, (size_t)Tmax * K * sizeof(GpuExpertGroup)));
+        NC_CUDA_CHECK(cudaMallocHost(&g.h_moe_slot_list, (size_t)Tmax * K * sizeof(int32_t)));
         const size_t sd2h_cap = Impl::single_d2h_ids_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
                               + Impl::single_d2h_wts_bytes(GpuCtx::SINGLE_D2H_MAX_T, std::max(K, GpuTaskPacket::MAX_K))
                               + (size_t)GpuCtx::SINGLE_D2H_MAX_T * (size_t)L * sizeof(float);

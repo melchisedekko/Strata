@@ -40,6 +40,7 @@ struct CpuExpertGroup {
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
+    int32_t out_slot[8] = {};            // optional per-member partial-output slot (deterministic reduce)
 };
 
 // Backwards-compatible single-token task helper (used by unit tests)
@@ -84,12 +85,14 @@ public:
     // Fast grouped execution (1..8 tokens per expert read): supports MXFP4 + K-quants + S4_K + S3_K + S2_K!
     void run_groups(const CpuExpertGroup* groups, int n_groups,
                     const float* latent_in_all, float* out_accum, int n_tokens,
-                    int latent_dim, int inter_dim, float clamp_scale);
+                    int latent_dim, int inter_dim, float clamp_scale,
+                    float* partial_out = nullptr);
 
     // Zero-syscall async dispatch on persistent coordinator thread
     void start_groups_async(const CpuExpertGroup* groups, int n_groups,
                             const float* latent_in_all, float* out_accum, int n_tokens,
-                            int latent_dim, int inter_dim, float clamp_scale);
+                            int latent_dim, int inter_dim, float clamp_scale,
+                            float* partial_out = nullptr);
     void wait_groups_async();
 
     // Single-task convenience wrapper (unit tests)
@@ -120,6 +123,7 @@ private:
     int cur_latent_dim_ = 768;
     int cur_inter_dim_ = 4096;
     float cur_clamp_ = 16.0f;
+    float* cur_partial_out_ = nullptr;   // when set: phase 1 writes per-slot partials, no thread sum
 
     // Pre-transformed activation caches
     bool has_sk_groups_ = false;
@@ -129,6 +133,7 @@ private:
     std::vector<NcCpuActQ8_1> kq_x_q8_;
     std::vector<NcCpuActQ8_1> kq_inter_q8_;
     std::vector<int> grp_inter_off_;
+    std::vector<std::vector<int>> w2_work_;  // deterministic per-thread phase-1 work lists (reproducible summation)
     std::vector<float> inter_buf_;
     std::vector<float> tls_out_;
     std::atomic<int> phase_{0};
@@ -149,6 +154,7 @@ private:
     int async_latent_dim_ = 768;
     int async_inter_dim_ = 4096;
     float async_clamp_ = 16.0f;
+    float* async_partial_out_ = nullptr;
 };
 
 // Runtime-dispatched single-row MXFP4 dot product (AVX2+FMA -> ARM64 NEON -> scalar)
