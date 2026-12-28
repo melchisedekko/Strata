@@ -8,7 +8,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -35,8 +37,82 @@ inline cudaError_t private_stream(cudaStream_t& s) {
     return cudaSuccess;
 }
 
+/// One page-locked block per thread and device, two halves used in turn, kept for the life of the process.
+struct CopyStage {
+    static constexpr size_t half = (size_t) 8 << 20;
+    uint8_t* mem = nullptr;
+    cudaEvent_t landed[2] = {nullptr, nullptr};
+};
+
+inline cudaError_t private_stage(CopyStage*& out) {
+    int dev = 0;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    thread_local std::vector<CopyStage> stages;
+    if (dev < 0) dev = 0;
+    if ((size_t) dev >= stages.size()) stages.resize((size_t) dev + 1);   // never freed: process lifetime
+    CopyStage& st = stages[(size_t) dev];
+    for (auto& ev : st.landed)
+        if (!ev && (e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming)) != cudaSuccess) { ev = nullptr; return e; }
+    if (!st.mem) {
+        void* p = nullptr;
+        if ((e = cudaHostAlloc(&p, 2 * CopyStage::half, cudaHostAllocDefault)) != cudaSuccess) return e;
+        st.mem = static_cast<uint8_t*>(p);
+#if defined(STRATA_ENABLE_HIP) || defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+        // Linux's amdgpu can leave the card with an old translation for an address just mapped; mapping and unmapping
+        // another page-locked block makes it renew them before the first copy uses this one.
+        void* q = nullptr;
+        if (cudaHostAlloc(&q, (size_t) 4 << 20, cudaHostAllocDefault) == cudaSuccess) (void) cudaFreeHost(q);
+        else (void) cudaGetLastError();
+#endif
+    }
+    out = &st;
+    return cudaSuccess;
+}
+
+/// A copy between the device and ORDINARY host memory (a std::vector), through the page-locked block above.  Handed such
+/// memory directly, the HIP runtime page-locks and maps it for that one copy and unmaps it after: hundreds of new mappings
+/// for a parked conversation, at addresses malloc uses again and again.  On Linux's amdgpu (seen on 7.0, gfx1030) the card
+/// sometimes still uses an address' old translation: "an illegal memory access was encountered", which ends the engine, or
+/// bytes that silently go to or come from the wrong place.  Here the card only ever sees one block, mapped once.
+/// Complete on return.
+inline cudaError_t copy_pageable(void* dst, const void* src, size_t bytes, bool to_device) {
+    cudaStream_t s = nullptr;
+    CopyStage* st = nullptr;
+    cudaError_t e = private_stream(s);
+    if (e == cudaSuccess) e = private_stage(st);
+    if (e != cudaSuccess) return e;
+    auto* d = static_cast<uint8_t*>(dst);
+    auto* h = static_cast<const uint8_t*>(src);
+    size_t at[2] = {0, 0}, n[2] = {0, 0};   // what each half carries now
+    const auto land = [&](int i) {          // wait for a half; a download is then moved to its place
+        if (!n[i]) return cudaSuccess;
+        const cudaError_t w = cudaEventSynchronize(st->landed[i]);
+        if (w == cudaSuccess && !to_device) std::memcpy(d + at[i], st->mem + (size_t) i * CopyStage::half, n[i]);
+        n[i] = 0;
+        core::progress_beat();   // #2049: a parked conversation is many of these; each one that lands is progress
+        return w;
+    };
+    int i = 0;
+    for (size_t off = 0; off < bytes; off += CopyStage::half, i ^= 1) {
+        if ((e = land(i)) != cudaSuccess) break;
+        const size_t k = std::min(CopyStage::half, bytes - off);
+        uint8_t* m = st->mem + (size_t) i * CopyStage::half;
+        if (to_device) std::memcpy(m, h + off, k);
+        e = to_device ? cudaMemcpyAsync(d + off, m, k, cudaMemcpyDefault, s) : cudaMemcpyAsync(m, h + off, k, cudaMemcpyDefault, s);
+        if (e == cudaSuccess) e = cudaEventRecord(st->landed[i], s);
+        if (e != cudaSuccess) break;
+        at[i] = off; n[i] = k;
+    }
+    for (int j = 0; j < 2; ++j, i ^= 1)
+        if (const cudaError_t w = land(i); e == cudaSuccess) e = w;
+    const cudaError_t w = cudaStreamSynchronize(s);   // nothing of a failed copy may still be on its way
+    return e != cudaSuccess ? e : w;
+}
+
 /// `queued`: the copy is only queued on the private stream, and the caller synchronizes the device (or orders a
 /// later launch after it with order_after_queued) before anything reads the target or writes the source.
+/// Only for memory the device knows (its own, or page-locked): ordinary memory goes through copy_pageable.
 inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes, bool queued = false) {
     cudaStream_t s = nullptr;
     cudaError_t e = private_stream(s);
