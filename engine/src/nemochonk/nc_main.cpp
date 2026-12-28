@@ -1162,6 +1162,12 @@ int main(int argc, char** argv) {
     auto t_tg1 = std::chrono::steady_clock::now();
     double tg_s = std::chrono::duration<double>(t_tg1 - t_tg0).count();
 
+    if (std::getenv("NC_PRINT_IDS")) {
+        std::fprintf(stderr, "\n[nc] gen_ids:");
+        for (int id : gen_ids) std::fprintf(stderr, " %d", id);
+        std::fprintf(stderr, "\n");
+    }
+
     const auto& st = eng.stats();
     double hit_pct = st.total_expert_lookups > 0
         ? (100.0 * (double)(st.vram_expert_hits + st.peer_expert_hits) / (double)st.total_expert_lookups) : 0.0;
