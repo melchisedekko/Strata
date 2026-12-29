@@ -24,7 +24,9 @@ constexpr int kWideRows = 64;         // rows widened together (wide keys)
 constexpr int kPromptRows = 256;      // the same while a prompt is read in chunks: matrix products (HIP)
 constexpr int kMaxEmbd = 4096;        // a row of R in shared memory
 
-enum { kSum, kScale, kCap, kPick, kShare };   // as they are; times `scale`; the sum no longer than the longest part; the longest alone; each by its share of the squared lengths
+enum { kSum, kScale, kCap, kPick, kShare, kLead, kKey };   // as they are; times `scale`; the sum no longer than the longest part; the longest alone; each by its share of the squared lengths; the longest at the first layer, alone in every layer of that token; the one whose key scores highest on that token (along=1), the same
+
+constexpr int kLeads = 256;
 
 struct State {                      // on the device; written by the host only between requests
     unsigned long long best;        // the ordered bits of the highest score << 32 | its fact; 0 = nothing scored
@@ -39,6 +41,7 @@ struct State {                      // on the device; written by the host only b
     int told;                       // 1 = `open` was given with the request (tests): the keys only report
     unsigned long long rows;        // layer `first` rows a part was applied to
     unsigned long long won[kMaxOpen];   // kPick, two or more open: how many times (tokens x layers) each part was the one that acted
+    int lead[kLeads];               // kLead: the slot chosen at the first layer, by position (a window is far shorter than this)
     int prompt;                     // the prompt's length
     int on;
 };
@@ -205,7 +208,7 @@ __global__ void choose_kernel(State* st, const unsigned int* top, float cut, int
 template <bool HALF>
 __global__ void apply_kernel(const void* __restrict__ k, int64_t ldk, float* __restrict__ y, const uint16_t* __restrict__ A,
                              const uint16_t* __restrict__ B, const int* __restrict__ has, State* st, int layer, int n_layers,
-                             int rank, int n_in, int n, const int32_t* __restrict__ pos, int stride, long long p0) {
+                             int rank, int n_in, int n, const int32_t* __restrict__ pos, int stride, long long p0, const unsigned int* __restrict__ pend, int facts) {
     const int t = blockIdx.x;
     const long long p = pos != nullptr ? (long long) pos[(int64_t) t * stride] : p0 + t;
     if (!st->on || p < st->prompt - 1) return;
@@ -260,9 +263,16 @@ __global__ void apply_kernel(const void* __restrict__ k, int64_t ldk, float* __r
             total += own[o];
             if (own[o] > longest) { longest = own[o]; first = o; }
         }
-        if (threadIdx.x == 0 && st->mix == kPick) atomicAdd(&st->won[first], 1ull);
+        if (st->mix == kKey && t < kPending && st->pending[t] == p)   // this window's scores, from the key layer just below
+            for (int o = 0; o < open; ++o)
+                if (o == 0 || pend[(int64_t) t * facts + slots[o]] > pend[(int64_t) t * facts + slots[first]]) first = o;
+        if (st->mix == kLead) {   // layers run one after the other: the first one's choice is there for the rest
+            if (layer > 0) first = st->lead[p % kLeads];
+            else if (threadIdx.x == 0) st->lead[p % kLeads] = first;
+        }
+        if (threadIdx.x == 0 && (st->mix == kPick || st->mix >= kLead)) atomicAdd(&st->won[first], 1ull);
         for (int o = 0; o < open; ++o)
-            w[o] = st->mix == kCap ? fminf(1.0f, sqrtf(longest / fmaxf(sum, 1e-30f))) : st->mix == kPick ? (o == first ? 1.0f : 0.0f) : own[o] / fmaxf(total, 1e-30f);
+            w[o] = st->mix == kCap ? fminf(1.0f, sqrtf(longest / fmaxf(sum, 1e-30f))) : st->mix == kPick || st->mix >= kLead ? (o == first ? 1.0f : 0.0f) : own[o] / fmaxf(total, 1e-30f);
     }
     for (int i = threadIdx.x; i < n; i += THREADS) {
         float d = 0.0f;
@@ -338,7 +348,7 @@ void minilora_begin(int64_t n_prompt, bool on) {
     s.prompt = (int) n_prompt; s.on = on ? 1 : 0; s.most = 1; s.mix = kPick; s.scale = 1.0f;
     for (int& o : s.open) o = -1;
     for (int& o : s.pending) o = -1;
-    // tests: STRATA_MINILORA_SWITCH=<file>, read at every request: "most=<1-8> next=<cut of the further facts> along=<0|1> told=<id,id> mix=<0-4> scale=<x>" (told=- : all shut)
+    // tests: STRATA_MINILORA_SWITCH=<file>, read at every request: "most=<1-8> next=<cut of the further facts> along=<0|1> told=<id,id> mix=<0-6> scale=<x>" (told=- : all shut)
     static const char* const path = std::getenv("STRATA_MINILORA_SWITCH");
     if (on && path != nullptr) {
         if (std::unique_ptr<std::FILE, Close> f{std::fopen(path, "r")}; f) {
@@ -348,7 +358,7 @@ void minilora_begin(int64_t n_prompt, bool on) {
             if (const char* q = std::strstr(buf, "most=")) s.most = std::max(1, std::min(kMaxOpen, std::atoi(q + 5)));
             if (const char* q = std::strstr(buf, "next=")) s.next = std::strtof(q + 5, nullptr);
             if (const char* q = std::strstr(buf, "along=")) s.along = std::atoi(q + 6) != 0;
-            if (const char* q = std::strstr(buf, "mix=")) s.mix = std::max(0, std::min((int) kShare, std::atoi(q + 4)));
+            if (const char* q = std::strstr(buf, "mix=")) s.mix = std::max(0, std::min((int) kKey, std::atoi(q + 4)));
             if (const char* q = std::strstr(buf, "scale=")) s.scale = std::strtof(q + 6, nullptr);
             if (const char* q = std::strstr(buf, "told=")) {
                 s.told = 1;
@@ -444,10 +454,10 @@ void minilora_apply(int64_t layer, const float* k, const uint16_t* k_half, int64
     const int l = (int) layer - g_info.first;
     if (k_half != nullptr)
         apply_kernel<true><<<(unsigned) T, THREADS, 0, (cudaStream_t) stream>>>(k_half, ldk, y, g_A, g_B, g_has, g_state, l, g_info.n_layers,
-                                                                                g_info.rank, (int) g_info.n_in, (int) g_info.n_embd, pos, pos_stride, (long long) p0);
+                                                                                g_info.rank, (int) g_info.n_in, (int) g_info.n_embd, pos, pos_stride, (long long) p0, g_pend, g_info.n_facts);
     else
         apply_kernel<false><<<(unsigned) T, THREADS, 0, (cudaStream_t) stream>>>(k, ldk, y, g_A, g_B, g_has, g_state, l, g_info.n_layers,
-                                                                                 g_info.rank, (int) g_info.n_in, (int) g_info.n_embd, pos, pos_stride, (long long) p0);
+                                                                                 g_info.rank, (int) g_info.n_in, (int) g_info.n_embd, pos, pos_stride, (long long) p0, g_pend, g_info.n_facts);
     check("minilora_apply");
 }
 
