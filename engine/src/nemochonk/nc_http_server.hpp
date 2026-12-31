@@ -6,6 +6,7 @@
 #include "nc_tekken.hpp"
 #include "nc_sampling.hpp"
 
+#include <climits>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -59,7 +60,7 @@ struct NcHttpServerConfig {
     int default_top_k = 0;
     uint64_t default_seed = 42;
     bool has_default_seed = false;
-    int default_max_tokens = 2048;
+    int default_max_tokens = INT_MAX;  // clamped to the room left in the context
 };
 
 using NcSampleFn = std::function<int(const std::vector<float>&, float, float, float, int, std::mt19937_64&)>;

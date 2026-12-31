@@ -918,7 +918,8 @@ int main(int argc, char** argv) {
         http_cfg.default_top_k = top_k;
         http_cfg.default_seed = seed;
         http_cfg.has_default_seed = seed_explicit;
-        http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : 2048;
+        // no cap unless --gen asks for one: the server clamps to the room left in the context
+        http_cfg.default_max_tokens = (gen_n > 128) ? gen_n : INT_MAX;
         return run_openai_http_server(eng, tok, opts, http_cfg, sample_logits);
     }
 
