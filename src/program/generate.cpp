@@ -75,6 +75,7 @@
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
+#include "strata/core/dense_adapter.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -802,6 +803,8 @@ struct Options {
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
     std::vector<std::pair<std::string, float>> cvec_files;
+    /// LoRA adapters merged into the native projections while they load (strata/core/dense_adapter.hpp): for the whole run
+    std::vector<std::pair<std::string, float>> lora_files;
     int cvec_first = -1, cvec_last = -1;   ///< llama.cpp's defaults: 1 .. the last layer
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
@@ -955,6 +958,8 @@ void usage() {
                  "                       and keeps the MTP layer loaded as the fallback (opt-in, Flash-Next, CUDA / HIP)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0 = --spec-min-p)\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 5 on Strix Halo / iGPU, --spec as given elsewhere)\n"
+                 "  --lora FILE | --lora-scaled FILE:SCALE[,...]  LoRA adapter GGUFs merged into the native projections while they\n"
+                 "                       load (Q8_0 matrices; needs --native; on for the whole run, no cost at run time)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
                  "                       format; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)\n"
                  "  --control-vector-layer-range A B  the layers it follows (inclusive; default 1 .. the last)\n"
@@ -2707,19 +2712,20 @@ int main(int argc, char** argv) {
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
-        else if (a == "--control-vector-scaled") {
+        else if (a == "--lora") o.lora_files.push_back({next("--lora"), 1.0f});
+        else if (a == "--control-vector-scaled" || a == "--lora-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
-            std::stringstream list(next("--control-vector-scaled"));
+            std::stringstream list(next(a.c_str()));
             std::string item;
             while (std::getline(list, item, ',')) {
                 const size_t colon = item.rfind(':');
                 char* end = nullptr;
                 const float sc = colon == std::string::npos ? 0.0f : std::strtof(item.c_str() + colon + 1, &end);
                 if (colon == std::string::npos || colon == 0 || end == item.c_str() + colon + 1 || *end != '\0') {
-                    std::fprintf(stderr, "--control-vector-scaled: expected FILE:SCALE, got '%s'\n", item.c_str());
+                    std::fprintf(stderr, "%s: expected FILE:SCALE, got '%s'\n", a.c_str(), item.c_str());
                     return 2;
                 }
-                o.cvec_files.push_back({item.substr(0, colon), sc});
+                (a == "--lora-scaled" ? o.lora_files : o.cvec_files).push_back({item.substr(0, colon), sc});
             }
         }
         else if (a == "--control-vector-layer-range") {
@@ -3792,6 +3798,18 @@ int main(int argc, char** argv) {
                      strata::ggml_type_name((uint32_t) native_embed.type()), (double) native_embed.bytes() / 1048576.0,
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - embed_t0).count());
     }
+    strata::core::DenseAdapter lora;
+    if (!o.lora_files.empty()) {
+        if (o.native_dense_gguf.empty() || o.keep_canonical) {
+            std::fprintf(stderr, "strata generate: --lora needs the native projections (--native) without --keep-canonical\n");
+            return 1;
+        }
+        if (!lora.load(o.lora_files, err)) {
+            std::fprintf(stderr, "strata generate: --lora: %s\n", err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: --lora: %zu matrices get an adapter while they load\n", lora.tensor_count());
+    }
     // Plan v0.3 P1: tensors served in native form are not also loaded in canonical form (~2.7 GB of VRAM back
     // to the expert cache with --native).  `--keep-canonical` loads both, as before.
     std::set<std::string> skip;
@@ -3932,7 +3950,7 @@ int main(int argc, char** argv) {
 
     strata::core::NativeDense native_dense;
     if (!o.native_dense_gguf.empty()) {
-        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key)) {
+        if (!native_dense.load(o.native_dense_gguf, wt, err, o.native_ple_key, 0, -1, &lora)) {
             std::fprintf(stderr, "strata generate: native dense projections: %s\n", err.c_str());
             return 1;
         }
@@ -4353,7 +4371,7 @@ int main(int argc, char** argv) {
                          (unsigned long long) (total_b >> 20));
             return false;
         }
-        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key)) {
+        if (!o.native_dense_gguf.empty() && !st.dense.load(o.native_dense_gguf, st.wt, err, o.native_ple_key, 0, -1, &lora)) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d native dense projections: %s\n", st.dev,
                          err.c_str());
             return false;
@@ -9502,6 +9520,8 @@ int main(int argc, char** argv) {
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                // only with an adapter: the sessions saved without one keep their fingerprint
+                if (!lora.empty()) c.switches.push_back({"lora", (int64_t) lora.digest()});
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
